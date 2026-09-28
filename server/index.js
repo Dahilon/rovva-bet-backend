@@ -6,6 +6,7 @@ import { createPostgresStore } from './postgresStore.js';
 import { placeBet } from '../src/application/placeBet.js';
 import { settleBetApplication } from '../src/application/settleBet.js';
 import { fromMinorUnits } from '../src/domain/money.js';
+import { createSupabaseAuthenticator, requireAuthenticatedUser } from './auth.js';
 
 export const REAL_MONEY_ENABLED = false;
 
@@ -33,15 +34,19 @@ function createDefaultStore() {
   return createPostgresStore({ connectionString: process.env.DATABASE_URL || 'postgres://rovva:rovva_dev_password@127.0.0.1:5433/rovva_dev' });
 }
 
-export function createRovvaRequestHandler({ store = createDefaultStore(), provider = createMockSportsbookProvider() } = {}) {
+export function createRovvaRequestHandler({ store = createDefaultStore(), provider = createMockSportsbookProvider(), authenticate = createSupabaseAuthenticator() } = {}) {
   if (REAL_MONEY_ENABLED !== false) throw new Error('Real-money functionality must remain disabled.');
   const idFactory = (prefix) => `${prefix}-${randomUUID()}`;
   const now = () => new Date().toISOString();
   const route = async (req, res) => {
     if (req.method === 'OPTIONS') return json(res, 204, {});
-    const url = new URL(req.url, 'http://127.0.0.1');
-    const parts = url.pathname.split('/').filter(Boolean);
-    try {
+      const url = new URL(req.url, 'http://127.0.0.1');
+      const parts = url.pathname.split('/').filter(Boolean);
+      try {
+      if (req.method === 'GET' && url.pathname === '/api/auth/me') {
+        const user = requireAuthenticatedUser(await authenticate(req));
+        return json(res, 200, { user: { id: user.id, email: user.email || null, phone: user.phone || null, userMetadata: user.user_metadata || {} } });
+      }
       if (req.method === 'GET' && url.pathname === '/health') return json(res, 200, { ok: true, realMoneyEnabled: REAL_MONEY_ENABLED, provider: provider.name });
       if (req.method === 'GET' && url.pathname === '/api/events') return json(res, 200, { provider: provider.name, events: await provider.getEvents() });
       if (req.method === 'GET' && parts[0] === 'api' && parts[1] === 'events' && parts[3] === 'markets') return json(res, 200, { eventId: parts[2], markets: await provider.getMarkets(parts[2]) });
@@ -87,7 +92,7 @@ export function createRovvaRequestHandler({ store = createDefaultStore(), provid
       if (req.method === 'GET' && url.pathname === '/api/wallet/ledger') return json(res, 200, { ledger: await store.ledger() });
       return json(res, 404, { error: 'Route not found.' });
     } catch (error) {
-      return json(res, 422, { error: error instanceof Error ? error.message : 'Request failed.' });
+      return json(res, error?.statusCode || 422, { error: error instanceof Error ? error.message : 'Request failed.' });
     }
   };
   return route;

@@ -27,6 +27,8 @@ npm test
 
 The database migration source is `db/migrations/001_initial.sql`. Financial writes use explicit PostgreSQL transactions and row locks.
 
+Authentication foundation: set `SUPABASE_URL` and `SUPABASE_ANON_KEY` to enable `GET /api/auth/me`, which validates a bearer token through Supabase Auth. The next step is mapping the verified Supabase user ID to Rovva's PostgreSQL `users` row and applying that identity to wallet, bet, and squad queries.
+
 ## Current boundary
 
 The frontend has not yet been switched to this API. That is the next integration phase: events and quotes first, then bet placement, wallet/ledger reads, settlements, and finally squad data.
