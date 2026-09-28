@@ -30,7 +30,7 @@ function publicBet(bet) {
 
 function createDefaultStore() {
   if (process.env.ROVVA_DB_MODE === 'json') return createDevelopmentStore();
-  return createPostgresStore({ connectionString: process.env.DATABASE_URL || 'postgres://rovva:rovva_dev_password@127.0.0.1:5432/rovva_dev' });
+  return createPostgresStore({ connectionString: process.env.DATABASE_URL || 'postgres://rovva:rovva_dev_password@127.0.0.1:5433/rovva_dev' });
 }
 
 export function createRovvaRequestHandler({ store = createDefaultStore(), provider = createMockSportsbookProvider() } = {}) {

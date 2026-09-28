@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { Pool } from 'pg';
 
-export async function migratePostgres({ connectionString = process.env.DATABASE_URL || 'postgres://rovva:rovva_dev_password@127.0.0.1:5432/rovva_dev', migrationsDirectory = path.resolve('db/migrations') } = {}) {
+export async function migratePostgres({ connectionString = process.env.DATABASE_URL || 'postgres://rovva:rovva_dev_password@127.0.0.1:5433/rovva_dev', migrationsDirectory = path.resolve('db/migrations') } = {}) {
   if (!connectionString) throw new Error('DATABASE_URL is required. Start PostgreSQL and copy .env.example before running migrations.');
   const pool = new Pool({ connectionString, max: 2, application_name: 'rovva-bet-migrations' });
   try {
