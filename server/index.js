@@ -11,7 +11,7 @@ import { createSupabaseAuthenticator, requireAuthenticatedUser } from './auth.js
 export const REAL_MONEY_ENABLED = false;
 
 function json(res, status, payload) {
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'Content-Type, Idempotency-Key', 'Access-Control-Allow-Methods': 'GET, POST, OPTIONS' });
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'Content-Type, Idempotency-Key, Authorization', 'Access-Control-Allow-Methods': 'GET, POST, OPTIONS' });
   res.end(JSON.stringify(payload));
 }
 
@@ -43,8 +43,14 @@ export function createRovvaRequestHandler({ store = createDefaultStore(), provid
       const url = new URL(req.url, 'http://127.0.0.1');
       const parts = url.pathname.split('/').filter(Boolean);
       try {
+      const protectedRoute = url.pathname === '/api/auth/me' || url.pathname.startsWith('/api/wallet') || url.pathname.startsWith('/api/bets');
+      const suppliedToken = Boolean(req.headers.authorization);
+      const authUser = await authenticate(req);
+      if (authUser) await store.upsertUser({ id: authUser.id, name: authUser.user_metadata?.full_name || authUser.user_metadata?.name || authUser.email || 'Rovva player', email: authUser.email, phone: authUser.phone, authProvider: authUser.app_metadata?.provider || 'oauth', authSubject: authUser.id });
+      if (protectedRoute && (process.env.ROVVA_AUTH_MODE === 'required' || suppliedToken)) requireAuthenticatedUser(authUser);
+      const userId = authUser?.id || 'demo-user';
       if (req.method === 'GET' && url.pathname === '/api/auth/me') {
-        const user = requireAuthenticatedUser(await authenticate(req));
+        const user = requireAuthenticatedUser(authUser);
         return json(res, 200, { user: { id: user.id, email: user.email || null, phone: user.phone || null, userMetadata: user.user_metadata || {} } });
       }
       if (req.method === 'GET' && url.pathname === '/health') return json(res, 200, { ok: true, realMoneyEnabled: REAL_MONEY_ENABLED, provider: provider.name });
@@ -62,34 +68,34 @@ export function createRovvaRequestHandler({ store = createDefaultStore(), provid
         const body = await readBody(req);
         const idempotencyKey = body.idempotencyKey || req.headers['idempotency-key'];
         if (!idempotencyKey) return json(res, 400, { error: 'Idempotency-Key is required.' });
-        const bets = await store.bets();
+        const bets = await store.bets(userId);
         const duplicate = bets.find((bet) => bet.idempotencyKey === idempotencyKey);
-        if (duplicate) return json(res, 200, { duplicate: true, bet: publicBet(duplicate), wallet: await store.serializeWallet() });
+        if (duplicate) return json(res, 200, { duplicate: true, bet: publicBet(duplicate), wallet: await store.serializeWallet(userId) });
         const quote = await store.quote(body.quoteId);
         if (!quote || quote.eventId !== body.eventId || quote.outcome !== body.outcome) return json(res, 400, { error: 'Quote is missing or does not match the selection.' });
         const providerBet = await provider.placeBet({ quoteId: quote.id, eventId: quote.eventId, outcome: quote.outcome, stake: body.stake });
-        const wallet = await store.wallet();
-        const result = placeBet({ selection: { eventId: quote.eventId, outcome: quote.outcome, odds: quote.odds }, stake: body.stake, availableBalance: fromMinorUnits(wallet.balanceMinor), existingBets: bets, existingLedger: await store.ledger(), idFactory, idempotencyKey, now: now(), providerBetId: providerBet.providerBetId, quoteId: quote.id });
-        const bet = { ...result.bet, userId: 'demo-user' };
+        const wallet = await store.wallet(userId);
+        const result = placeBet({ selection: { eventId: quote.eventId, outcome: quote.outcome, odds: quote.odds }, stake: body.stake, availableBalance: fromMinorUnits(wallet.balanceMinor), existingBets: bets, existingLedger: await store.ledger(userId), idFactory, idempotencyKey, now: now(), providerBetId: providerBet.providerBetId, quoteId: quote.id });
+        const bet = { ...result.bet, userId };
         const persisted = await store.acceptBetTransaction({ bet, ledgerEntry: result.ledgerEntry, auditEvent: { id: idFactory('AUDIT'), action: 'bet.accepted', entityId: bet.id, createdAt: now() } });
-        return json(res, 201, { duplicate: false, bet: publicBet(persisted.bet), wallet: await store.serializeWallet(), ledgerEntry: persisted.ledgerEntry });
+        return json(res, 201, { duplicate: false, bet: publicBet(persisted.bet), wallet: await store.serializeWallet(userId), ledgerEntry: persisted.ledgerEntry });
       }
-      if (req.method === 'GET' && url.pathname === '/api/bets') return json(res, 200, { bets: (await store.bets()).map(publicBet) });
+      if (req.method === 'GET' && url.pathname === '/api/bets') return json(res, 200, { bets: (await store.bets(userId)).map(publicBet) });
       if (req.method === 'GET' && parts[0] === 'api' && parts[1] === 'bets' && parts[2] && parts.length === 3) {
-        const bet = await store.bet(parts[2]);
+        const bet = await store.bet(parts[2], userId);
         return bet ? json(res, 200, { bet: publicBet(bet) }) : json(res, 404, { error: 'Bet not found.' });
       }
       if (req.method === 'POST' && parts[0] === 'api' && parts[1] === 'bets' && parts[3] === 'settle') {
         const body = await readBody(req);
-        const bet = await store.bet(parts[2]);
+        const bet = await store.bet(parts[2], userId);
         if (!bet) return json(res, 404, { error: 'Bet not found.' });
-        const wallet = await store.wallet();
-        const result = settleBetApplication({ bet, result: body.result, balance: fromMinorUnits(wallet.balanceMinor), existingLedger: await store.ledger(), idFactory, now: now(), reason: body.reason });
+        const wallet = await store.wallet(userId);
+        const result = settleBetApplication({ bet, result: body.result, balance: fromMinorUnits(wallet.balanceMinor), existingLedger: await store.ledger(userId), idFactory, now: now(), reason: body.reason });
         const persisted = await store.settleBetTransaction({ bet: result.bet, settlement: result.settlement, ledgerEntry: result.ledgerEntry, auditEvent: { id: idFactory('AUDIT'), action: 'bet.settled', entityId: bet.id, createdAt: now() } });
-        return json(res, 200, { bet: publicBet(persisted.bet), settlement: persisted.settlement, wallet: await store.serializeWallet(), ledgerEntry: persisted.ledgerEntry });
+        return json(res, 200, { bet: publicBet(persisted.bet), settlement: persisted.settlement, wallet: await store.serializeWallet(userId), ledgerEntry: persisted.ledgerEntry });
       }
-      if (req.method === 'GET' && url.pathname === '/api/wallet') return json(res, 200, { wallet: await store.serializeWallet() });
-      if (req.method === 'GET' && url.pathname === '/api/wallet/ledger') return json(res, 200, { ledger: await store.ledger() });
+      if (req.method === 'GET' && url.pathname === '/api/wallet') return json(res, 200, { wallet: await store.serializeWallet(userId) });
+      if (req.method === 'GET' && url.pathname === '/api/wallet/ledger') return json(res, 200, { ledger: await store.ledger(userId) });
       return json(res, 404, { error: 'Route not found.' });
     } catch (error) {
       return json(res, error?.statusCode || 422, { error: error instanceof Error ? error.message : 'Request failed.' });

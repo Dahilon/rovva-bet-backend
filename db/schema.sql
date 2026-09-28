@@ -4,8 +4,16 @@
 CREATE TABLE users (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
+  auth_provider TEXT,
+  auth_subject TEXT,
+  email TEXT,
+  phone TEXT,
   created_at TIMESTAMPTZ NOT NULL
 );
+
+CREATE UNIQUE INDEX users_auth_identity_idx
+  ON users(auth_provider, auth_subject)
+  WHERE auth_provider IS NOT NULL AND auth_subject IS NOT NULL;
 
 CREATE TABLE sessions (
   id TEXT PRIMARY KEY,

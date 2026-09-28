@@ -26,9 +26,14 @@ export function createPostgresStore({ connectionString = process.env.DATABASE_UR
   const query = (text, values) => db.query(text, values);
   return {
     async close() { if (typeof db.end === 'function') await db.end(); },
-    async user() { const result = await query('SELECT id, name, created_at AS "createdAt" FROM users WHERE id = $1', ['demo-user']); return result.rows[0] || null; },
-    async wallet() { const result = await query('SELECT id, user_id AS "userId", currency, balance_minor AS "balanceMinor", opening_balance_minor AS "openingBalanceMinor" FROM wallets WHERE id = $1', ['demo-wallet']); const row = result.rows[0]; return row ? { ...row, balanceMinor: Number(row.balanceMinor), openingBalanceMinor: Number(row.openingBalanceMinor) } : null; },
-    async serializeWallet() { const row = await this.wallet(); return { ...row, balance: fromMinorUnits(row.balanceMinor) }; },
+    async user(userId = 'demo-user') { const result = await query('SELECT id, name, email, phone, auth_provider AS "authProvider", auth_subject AS "authSubject", created_at AS "createdAt" FROM users WHERE id = $1', [userId]); return result.rows[0] || null; },
+    async upsertUser(user) {
+      const result = await query(`INSERT INTO users (id, name, email, phone, auth_provider, auth_subject, created_at) VALUES ($1,$2,$3,$4,$5,$6,now()) ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, email = EXCLUDED.email, phone = EXCLUDED.phone, auth_provider = EXCLUDED.auth_provider, auth_subject = EXCLUDED.auth_subject RETURNING id, name, email, phone, auth_provider AS "authProvider", auth_subject AS "authSubject", created_at AS "createdAt"`, [user.id, user.name || user.email || 'Rovva player', user.email || null, user.phone || null, user.authProvider || null, user.authSubject || null]);
+      await query(`INSERT INTO wallets (id, user_id, currency, balance_minor, opening_balance_minor) VALUES ($1,$2,'ETB',100000,100000) ON CONFLICT (user_id) DO NOTHING`, [`wallet-${user.id}`, user.id]);
+      return result.rows[0];
+    },
+    async wallet(userId = 'demo-user') { const result = await query('SELECT id, user_id AS "userId", currency, balance_minor AS "balanceMinor", opening_balance_minor AS "openingBalanceMinor" FROM wallets WHERE user_id = $1', [userId]); const row = result.rows[0]; return row ? { ...row, balanceMinor: Number(row.balanceMinor), openingBalanceMinor: Number(row.openingBalanceMinor) } : null; },
+    async serializeWallet(userId = 'demo-user') { const row = await this.wallet(userId); return { ...row, balance: fromMinorUnits(row.balanceMinor) }; },
     async addQuote(quote, event) {
       const client = await db.connect();
       try {
@@ -45,23 +50,24 @@ export function createPostgresStore({ connectionString = process.env.DATABASE_UR
       } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
     },
     async quote(id) { const result = await query(`SELECT q.id, q.version, q.odds, q.quoted_at AS "quotedAt", q.expires_at AS "expiresAt", m.event_id AS "eventId", s.outcome FROM quotes q JOIN selections s ON s.id = q.selection_id JOIN markets m ON m.id = s.market_id WHERE q.id = $1`, [id]); const row = result.rows[0]; return row ? { ...row, odds: Number(row.odds) } : null; },
-    async bets() { const result = await query('SELECT id, user_id AS "userId", event_id AS "eventId", quote_id AS "quoteId", provider_bet_id AS "providerBetId", idempotency_key AS "idempotencyKey", outcome, odds, stake_minor, potential_return_minor, status, accepted_at, updated_at, settled_at, settlement_reason FROM bets ORDER BY accepted_at DESC'); return result.rows.map(mapBet); },
-    async bet(id) { const result = await query('SELECT id, user_id AS "userId", event_id AS "eventId", quote_id AS "quoteId", provider_bet_id AS "providerBetId", idempotency_key AS "idempotencyKey", outcome, odds, stake_minor, potential_return_minor, status, accepted_at, updated_at, settled_at, settlement_reason FROM bets WHERE id = $1', [id]); return mapBet(result.rows[0]); },
-    async ledger() { const result = await query('SELECT id, wallet_id AS "walletId", bet_id AS "betId", type, amount_minor, balance_after_minor, created_at, description FROM ledger_entries ORDER BY created_at DESC'); return result.rows.map(mapLedger); },
+    async bets(userId = 'demo-user') { const result = await query('SELECT id, user_id AS "userId", event_id AS "eventId", quote_id AS "quoteId", provider_bet_id AS "providerBetId", idempotency_key AS "idempotencyKey", outcome, odds, stake_minor, potential_return_minor, status, accepted_at, updated_at, settled_at, settlement_reason FROM bets WHERE user_id = $1 ORDER BY accepted_at DESC', [userId]); return result.rows.map(mapBet); },
+    async bet(id, userId = 'demo-user') { const result = await query('SELECT id, user_id AS "userId", event_id AS "eventId", quote_id AS "quoteId", provider_bet_id AS "providerBetId", idempotency_key AS "idempotencyKey", outcome, odds, stake_minor, potential_return_minor, status, accepted_at, updated_at, settled_at, settlement_reason FROM bets WHERE id = $1 AND user_id = $2', [id, userId]); return mapBet(result.rows[0]); },
+    async ledger(userId = 'demo-user') { const result = await query('SELECT l.id, l.wallet_id AS "walletId", l.bet_id AS "betId", l.type, l.amount_minor, l.balance_after_minor, l.created_at, l.description FROM ledger_entries l JOIN wallets w ON w.id = l.wallet_id WHERE w.user_id = $1 ORDER BY l.created_at DESC', [userId]); return result.rows.map(mapLedger); },
     async acceptBetTransaction({ bet, ledgerEntry, auditEvent }) {
       const client = await db.connect();
       try {
         await client.query('BEGIN');
-        const existing = await client.query('SELECT id, user_id AS "userId", event_id AS "eventId", quote_id AS "quoteId", provider_bet_id AS "providerBetId", idempotency_key AS "idempotencyKey", outcome, odds, stake_minor, potential_return_minor, status, accepted_at, updated_at, settled_at, settlement_reason FROM bets WHERE idempotency_key = $1 FOR UPDATE', [bet.idempotencyKey]);
-        if (existing.rows[0]) { await client.query('COMMIT'); return { duplicate: true, bet: mapBet(existing.rows[0]), ledgerEntry: null, balanceMinor: Number((await this.wallet()).balanceMinor) }; }
-        const walletResult = await client.query('SELECT balance_minor FROM wallets WHERE id = $1 FOR UPDATE', ['demo-wallet']);
+        const existing = await client.query('SELECT id, user_id AS "userId", event_id AS "eventId", quote_id AS "quoteId", provider_bet_id AS "providerBetId", idempotency_key AS "idempotencyKey", outcome, odds, stake_minor, potential_return_minor, status, accepted_at, updated_at, settled_at, settlement_reason FROM bets WHERE idempotency_key = $1 AND user_id = $2 FOR UPDATE', [bet.idempotencyKey, bet.userId]);
+        if (existing.rows[0]) { await client.query('COMMIT'); return { duplicate: true, bet: mapBet(existing.rows[0]), ledgerEntry: null, balanceMinor: Number((await this.wallet(bet.userId)).balanceMinor) }; }
+        const walletResult = await client.query('SELECT id, balance_minor FROM wallets WHERE user_id = $1 FOR UPDATE', [bet.userId]);
+        const walletId = walletResult.rows[0]?.id;
         const balanceMinor = Number(walletResult.rows[0]?.balance_minor);
         if (balanceMinor < bet.stakeMinor) throw new Error('Insufficient demo balance.');
         const balanceAfterMinor = balanceMinor - bet.stakeMinor;
         const acceptedAt = bet.acceptedAt;
         await client.query(`INSERT INTO bets (id,user_id,event_id,quote_id,provider_bet_id,idempotency_key,outcome,odds,stake_minor,potential_return_minor,status,accepted_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`, [bet.id, bet.userId, bet.eventId, bet.quoteId, bet.providerBetId, bet.idempotencyKey, bet.outcome, bet.odds, bet.stakeMinor, bet.potentialReturnMinor, bet.status, acceptedAt, acceptedAt]);
-        await client.query(`INSERT INTO ledger_entries (id,wallet_id,bet_id,type,amount_minor,balance_after_minor,created_at,description) VALUES ($1,'demo-wallet',$2,$3,$4,$5,$6,$7)`, [ledgerEntry.id, bet.id, ledgerEntry.type, ledgerEntry.amountMinor, balanceAfterMinor, ledgerEntry.createdAt, ledgerEntry.description]);
-        await client.query('UPDATE wallets SET balance_minor = $1 WHERE id = $2', [balanceAfterMinor, 'demo-wallet']);
+        await client.query(`INSERT INTO ledger_entries (id,wallet_id,bet_id,type,amount_minor,balance_after_minor,created_at,description) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [ledgerEntry.id, walletId, bet.id, ledgerEntry.type, ledgerEntry.amountMinor, balanceAfterMinor, ledgerEntry.createdAt, ledgerEntry.description]);
+        await client.query('UPDATE wallets SET balance_minor = $1 WHERE id = $2', [balanceAfterMinor, walletId]);
         await client.query('INSERT INTO audit_events (id, action, entity_id, created_at) VALUES ($1,$2,$3,$4)', [auditEvent.id, auditEvent.action, auditEvent.entityId, auditEvent.createdAt]);
         await client.query('COMMIT');
         return { duplicate: false, bet, ledgerEntry: { ...ledgerEntry, balanceAfterMinor }, balanceMinor: balanceAfterMinor };
@@ -75,14 +81,15 @@ export function createPostgresStore({ connectionString = process.env.DATABASE_UR
         if (!currentResult.rows[0]) throw new Error('Bet not found.');
         const alreadySettled = await client.query(`SELECT 1 FROM settlements WHERE bet_id = $1 AND result <> 'corrected' LIMIT 1`, [bet.id]);
         if (alreadySettled.rows[0]) throw new Error('Bet has already been settled.');
-        const walletResult = await client.query('SELECT balance_minor FROM wallets WHERE id = $1 FOR UPDATE', ['demo-wallet']);
+        const walletResult = await client.query('SELECT id, balance_minor FROM wallets WHERE user_id = $1 FOR UPDATE', [bet.userId]);
+        const walletId = walletResult.rows[0]?.id;
         const balanceMinor = Number(walletResult.rows[0].balance_minor);
         const balanceAfterMinor = balanceMinor + settlement.creditMinor;
         if (balanceAfterMinor < 0) throw new Error('Settlement would make the wallet negative.');
         await client.query('UPDATE bets SET status = $1, updated_at = $2, settled_at = $3, settlement_reason = $4 WHERE id = $5', [bet.status, bet.updatedAt, bet.settledAt, bet.settlementReason || '', bet.id]);
         await client.query('INSERT INTO settlements (id,bet_id,result,credit_minor,reason,created_at) VALUES ($1,$2,$3,$4,$5,$6)', [settlement.id, bet.id, settlement.result, settlement.creditMinor, settlement.reason, settlement.createdAt]);
-        if (ledgerEntry) await client.query(`INSERT INTO ledger_entries (id,wallet_id,bet_id,type,amount_minor,balance_after_minor,created_at,description) VALUES ($1,'demo-wallet',$2,$3,$4,$5,$6,$7)`, [ledgerEntry.id, bet.id, ledgerEntry.type, ledgerEntry.amountMinor, balanceAfterMinor, ledgerEntry.createdAt, ledgerEntry.description]);
-        await client.query('UPDATE wallets SET balance_minor = $1 WHERE id = $2', [balanceAfterMinor, 'demo-wallet']);
+        if (ledgerEntry) await client.query(`INSERT INTO ledger_entries (id,wallet_id,bet_id,type,amount_minor,balance_after_minor,created_at,description) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [ledgerEntry.id, walletId, bet.id, ledgerEntry.type, ledgerEntry.amountMinor, balanceAfterMinor, ledgerEntry.createdAt, ledgerEntry.description]);
+        await client.query('UPDATE wallets SET balance_minor = $1 WHERE id = $2', [balanceAfterMinor, walletId]);
         await client.query('INSERT INTO audit_events (id, action, entity_id, created_at) VALUES ($1,$2,$3,$4)', [auditEvent.id, auditEvent.action, auditEvent.entityId, auditEvent.createdAt]);
         await client.query('COMMIT');
         return { bet, settlement, ledgerEntry: ledgerEntry ? { ...ledgerEntry, balanceAfterMinor } : null, balanceMinor: balanceAfterMinor };
