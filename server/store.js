@@ -1,0 +1,70 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fromMinorUnits } from '../src/domain/money.js';
+
+export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE || 'server/data/rovva-dev.json', persist = true } = {}) {
+  const resolvedPath = path.resolve(filePath);
+  const initial = {
+    users: [{ id: 'demo-user', name: 'Demo Player', createdAt: '2026-09-27T12:00:00.000Z' }],
+    wallets: [{ id: 'demo-wallet', userId: 'demo-user', currency: 'ETB', balanceMinor: 100000, openingBalanceMinor: 100000 }],
+    quotes: [], bets: [], ledger: [], settlements: [], squads: [], auditEvents: [],
+  };
+  let state = structuredClone(initial);
+  if (persist && fs.existsSync(resolvedPath)) {
+    try { state = { ...state, ...JSON.parse(fs.readFileSync(resolvedPath, 'utf8')) }; } catch { /* start with a clean demo store */ }
+  }
+  const save = () => {
+    if (!persist) return;
+    fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
+    fs.writeFileSync(resolvedPath, JSON.stringify(state, null, 2));
+  };
+  const wallet = () => state.wallets.find((item) => item.id === 'demo-wallet');
+  return {
+    state,
+    save,
+    user() { return state.users[0]; },
+    wallet,
+    addQuote(quote) { state.quotes.push(quote); save(); return quote; },
+    quote(id) { return state.quotes.find((quote) => quote.id === id); },
+    bets() { return [...state.bets]; },
+    bet(id) { return state.bets.find((bet) => bet.id === id); },
+    addBet(bet) { state.bets.unshift(bet); save(); return bet; },
+    updateBet(id, next) { const index = state.bets.findIndex((bet) => bet.id === id); if (index < 0) throw new Error('Bet not found.'); state.bets[index] = next; save(); return next; },
+    addLedgerEntry(entry) { state.ledger.unshift(entry); save(); return entry; },
+    ledger() { return [...state.ledger]; },
+    addSettlement(settlement) { state.settlements.unshift(settlement); save(); return settlement; },
+    addAuditEvent(event) { state.auditEvents.unshift(event); save(); return event; },
+    acceptBetTransaction({ bet, ledgerEntry, auditEvent }) {
+      const duplicate = state.bets.find((item) => item.idempotencyKey === bet.idempotencyKey);
+      if (duplicate) return { duplicate: true, bet: duplicate, ledgerEntry: state.ledger.find((entry) => entry.betId === duplicate.id) || null, balanceMinor: wallet().balanceMinor };
+      if (wallet().balanceMinor < bet.stakeMinor) throw new Error('Insufficient demo balance.');
+      const balanceAfterMinor = wallet().balanceMinor - bet.stakeMinor;
+      const nextLedgerEntry = { ...ledgerEntry, balanceAfterMinor };
+      wallet().balanceMinor = balanceAfterMinor;
+      state.bets.unshift(bet);
+      state.ledger.unshift(nextLedgerEntry);
+      state.auditEvents.unshift(auditEvent);
+      save();
+      return { duplicate: false, bet, ledgerEntry: nextLedgerEntry, balanceMinor: wallet().balanceMinor };
+    },
+    settleBetTransaction({ bet, settlement, ledgerEntry, auditEvent }) {
+      const current = state.bets.find((item) => item.id === bet.id);
+      if (!current) throw new Error('Bet not found.');
+      if (state.settlements.some((item) => item.betId === bet.id && item.result !== 'corrected')) throw new Error('Bet has already been settled.');
+      const balanceAfterMinor = wallet().balanceMinor + settlement.creditMinor;
+      if (balanceAfterMinor < 0) throw new Error('Settlement would make the wallet negative.');
+      const nextLedgerEntry = ledgerEntry ? { ...ledgerEntry, balanceAfterMinor } : null;
+      wallet().balanceMinor = balanceAfterMinor;
+      state.bets = state.bets.map((item) => item.id === bet.id ? bet : item);
+      state.settlements.unshift(settlement);
+      if (nextLedgerEntry) state.ledger.unshift(nextLedgerEntry);
+      state.auditEvents.unshift(auditEvent);
+      save();
+      return { bet, settlement, ledgerEntry: nextLedgerEntry, balanceMinor: wallet().balanceMinor };
+    },
+    serializeWallet() {
+      const current = wallet();
+      return { ...current, balance: fromMinorUnits(current.balanceMinor) };
+    },
+  };
+}

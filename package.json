@@ -1,0 +1,16 @@
+{
+  "name": "rovva-bet-backend",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "server": "node server/index.js",
+    "db:migrate": "node server/migrate.js",
+    "football:sync": "node server/footballIngest.js",
+    "test": "node --test",
+    "db:down": "docker compose down"
+  },
+  "dependencies": {
+    "pg": "^8.23.0"
+  }
+}
