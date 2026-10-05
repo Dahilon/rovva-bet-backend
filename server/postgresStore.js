@@ -20,12 +20,87 @@ function mapLedger(row) {
   return { ...row, amountMinor: Number(row.amount_minor), balanceAfterMinor: Number(row.balance_after_minor), createdAt: row.created_at };
 }
 
+const SQUAD_COLUMNS = `s.id, s.owner_id AS "ownerId", s.name, s.description, s.visibility, s.avatar_url AS "avatarUrl", s.position_sharing_mode AS "positionSharingMode", s.created_at AS "createdAt", s.updated_at AS "updatedAt"`;
+
+function mapSquad(row) {
+  if (!row) return null;
+  return { ...row, memberCount: row.memberCount != null ? Number(row.memberCount) : undefined };
+}
+
 export function createPostgresStore({ connectionString = process.env.DATABASE_URL, pool } = {}) {
   if (!pool && !connectionString) throw new Error('DATABASE_URL is required for the PostgreSQL repository.');
   const db = pool || new Pool({ connectionString, max: 10, application_name: 'rovva-bet-demo' });
   const query = (text, values) => db.query(text, values);
   return {
     async close() { if (typeof db.end === 'function') await db.end(); },
+    async saveMarketPriceHistory(points) {
+      if (!points.length) return 0;
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        for (const point of points) {
+          await client.query(`INSERT INTO market_price_history (provider, provider_market_id, outcome, observed_at, price, resolution_seconds, volume, open_price, high_price, low_price, close_price, fetched_at)
+            VALUES ($1,$2,$3,to_timestamp($4),$5,$6,$7,$8,$9,$10,$11,now())
+            ON CONFLICT (provider, provider_market_id, outcome, observed_at) DO UPDATE SET price = EXCLUDED.price, resolution_seconds = EXCLUDED.resolution_seconds, volume = EXCLUDED.volume, open_price = EXCLUDED.open_price, high_price = EXCLUDED.high_price, low_price = EXCLUDED.low_price, close_price = EXCLUDED.close_price, fetched_at = now()`,
+          [point.provider, String(point.marketId), point.outcome || '', point.timestamp, point.price, point.resolutionSeconds, point.volume, point.open, point.high, point.low, point.close]);
+        }
+        await client.query('COMMIT');
+        return points.length;
+      } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
+    },
+    async marketPriceHistory({ provider, marketId, start, end, limit = 10000 }) {
+      const result = await query(`SELECT provider, provider_market_id AS "marketId", NULLIF(outcome, '') AS outcome,
+          EXTRACT(EPOCH FROM observed_at)::bigint AS timestamp, price::float8 AS price,
+          resolution_seconds AS "resolutionSeconds", volume::float8 AS volume,
+          open_price::float8 AS open, high_price::float8 AS high, low_price::float8 AS low,
+          close_price::float8 AS close
+        FROM market_price_history
+        WHERE provider = $1 AND provider_market_id = $2
+          AND ($3::bigint IS NULL OR observed_at >= to_timestamp($3))
+          AND ($4::bigint IS NULL OR observed_at <= to_timestamp($4))
+        ORDER BY observed_at ASC LIMIT $5`, [provider, String(marketId), start ?? null, end ?? null, limit]);
+      return result.rows.map((point) => ({ ...point, timestamp: Number(point.timestamp) }));
+    },
+    async saveExternalMarkets(markets) {
+      if (!markets.length) return 0;
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        for (const market of markets) {
+          await client.query(`INSERT INTO external_market_links (provider, provider_event_id, provider_market_id, provider_series_ticker, title, outcome, status, metadata, updated_at)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,now())
+            ON CONFLICT (provider, provider_market_id) DO UPDATE SET provider_event_id = EXCLUDED.provider_event_id, provider_series_ticker = EXCLUDED.provider_series_ticker, title = EXCLUDED.title, outcome = EXCLUDED.outcome, status = EXCLUDED.status, metadata = EXCLUDED.metadata, updated_at = now()`,
+          [market.provider, String(market.eventId || ''), String(market.marketId), market.seriesTicker || null, market.title || null, market.outcome || null, market.status || null, JSON.stringify(market)]);
+        }
+        await client.query('COMMIT');
+        return markets.length;
+      } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
+    },
+    async externalMarkets({ provider, query: search = '', limit = 100 } = {}) {
+      const result = await query(`SELECT provider, provider_event_id AS "eventId", provider_market_id AS "marketId", provider_series_ticker AS "seriesTicker", title, outcome, status, metadata, updated_at AS "updatedAt"
+        FROM external_market_links
+        WHERE ($1::text IS NULL OR provider = $1) AND ($2 = '' OR title ILIKE '%' || $2 || '%')
+        ORDER BY updated_at DESC LIMIT $3`, [provider || null, search, limit]);
+      return result.rows.map((row) => ({ ...row, ...row.metadata }));
+    },
+    async saveSportsbookSnapshots(events) {
+      const snapshots = [];
+      for (const event of events) for (const market of event.markets || []) for (const outcome of market.outcomes || []) snapshots.push({ provider: event.provider, providerEventId: event.providerEventId, sportKey: event.sportKey, league: event.league, homeTeam: event.home, awayTeam: event.away, scheduledAt: event.scheduledAt, marketKey: market.key, bookmakerKey: market.bookmaker, bookmakerName: market.bookmakerName, outcomeKey: outcome.key, outcomeName: outcome.name, point: outcome.point ?? 0, decimalOdds: outcome.price, observedAt: market.updatedAt || event.fetchedAt, fetchedAt: event.fetchedAt, raw: outcome });
+      if (!snapshots.length) return 0;
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        for (const row of snapshots) await client.query(`INSERT INTO sportsbook_odds_snapshots (provider, provider_event_id, sport_key, league, home_team, away_team, scheduled_at, market_key, bookmaker_key, bookmaker_name, outcome_key, outcome_name, point, decimal_odds, observed_at, fetched_at, raw)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::jsonb)
+          ON CONFLICT (provider, provider_event_id, market_key, bookmaker_key, outcome_name, point, observed_at) DO UPDATE SET decimal_odds = EXCLUDED.decimal_odds, fetched_at = EXCLUDED.fetched_at, raw = EXCLUDED.raw`, [row.provider, row.providerEventId, row.sportKey, row.league, row.homeTeam, row.awayTeam, row.scheduledAt, row.marketKey, row.bookmakerKey, row.bookmakerName, row.outcomeKey, row.outcomeName, row.point, row.decimalOdds, row.observedAt, row.fetchedAt, JSON.stringify(row.raw)]);
+        await client.query('COMMIT');
+        return snapshots.length;
+      } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
+    },
+    async sportsbookSnapshots({ provider = 'the-odds-api', eventId, limit = 10000 } = {}) {
+      const result = await query(`SELECT provider, provider_event_id AS "providerEventId", sport_key AS "sportKey", league, home_team AS home, away_team AS away, scheduled_at AS "scheduledAt", market_key AS "marketKey", bookmaker_key AS "bookmakerKey", bookmaker_name AS "bookmakerName", outcome_key AS "outcomeKey", outcome_name AS "outcomeName", point::float8 AS point, decimal_odds::float8 AS "decimalOdds", EXTRACT(EPOCH FROM observed_at)::bigint AS "observedAt", EXTRACT(EPOCH FROM fetched_at)::bigint AS "fetchedAt", raw FROM sportsbook_odds_snapshots WHERE provider = $1 AND ($2::text IS NULL OR provider_event_id = $2) ORDER BY observed_at DESC LIMIT $3`, [provider, eventId || null, limit]);
+      return result.rows.map((row) => ({ ...row, observedAt: Number(row.observedAt), fetchedAt: Number(row.fetchedAt) }));
+    },
     async user(userId = 'demo-user') { const result = await query('SELECT id, name, email, phone, auth_provider AS "authProvider", auth_subject AS "authSubject", created_at AS "createdAt" FROM users WHERE id = $1', [userId]); return result.rows[0] || null; },
     async upsertUser(user) {
       const result = await query(`INSERT INTO users (id, name, email, phone, auth_provider, auth_subject, created_at) VALUES ($1,$2,$3,$4,$5,$6,now()) ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, email = EXCLUDED.email, phone = EXCLUDED.phone, auth_provider = EXCLUDED.auth_provider, auth_subject = EXCLUDED.auth_subject RETURNING id, name, email, phone, auth_provider AS "authProvider", auth_subject AS "authSubject", created_at AS "createdAt"`, [user.id, user.name || user.email || 'Rovva player', user.email || null, user.phone || null, user.authProvider || null, user.authSubject || null]);
@@ -93,6 +168,110 @@ export function createPostgresStore({ connectionString = process.env.DATABASE_UR
         await client.query('INSERT INTO audit_events (id, action, entity_id, created_at) VALUES ($1,$2,$3,$4)', [auditEvent.id, auditEvent.action, auditEvent.entityId, auditEvent.createdAt]);
         await client.query('COMMIT');
         return { bet, settlement, ledgerEntry: ledgerEntry ? { ...ledgerEntry, balanceAfterMinor } : null, balanceMinor: balanceAfterMinor };
+      } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
+    },
+    async listSquads(userId = 'demo-user') {
+      const result = await query(
+        `SELECT ${SQUAD_COLUMNS}, COUNT(m2.user_id) AS "memberCount", MAX(CASE WHEN m2.user_id = $1 THEN m2.role END) AS "viewerRole"
+         FROM squads s
+         LEFT JOIN squad_members m2 ON m2.squad_id = s.id
+         WHERE s.visibility = 'public' OR EXISTS (SELECT 1 FROM squad_members m1 WHERE m1.squad_id = s.id AND m1.user_id = $1)
+         GROUP BY s.id
+         ORDER BY s.created_at DESC`,
+        [userId],
+      );
+      return result.rows.map(mapSquad);
+    },
+    async squad(id) { const result = await query(`SELECT ${SQUAD_COLUMNS} FROM squads s WHERE s.id = $1`, [id]); return mapSquad(result.rows[0]); },
+    async squadMembership(squadId, userId) { const result = await query('SELECT squad_id AS "squadId", user_id AS "userId", role, created_at AS "createdAt" FROM squad_members WHERE squad_id = $1 AND user_id = $2', [squadId, userId]); return result.rows[0] || null; },
+    async createSquad({ id, ownerId, name, description, visibility, avatarUrl, positionSharingMode, createdAt }) {
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        await client.query(`INSERT INTO squads (id, owner_id, name, description, visibility, avatar_url, position_sharing_mode, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8)`, [id, ownerId, name, description || '', visibility, avatarUrl || null, positionSharingMode || 'all', createdAt]);
+        await client.query(`INSERT INTO squad_members (squad_id, user_id, role, created_at) VALUES ($1,$2,'owner',$3)`, [id, ownerId, createdAt]);
+        await client.query('COMMIT');
+      } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
+      return this.squad(id);
+    },
+    async updateSquad(id, patch) {
+      const fields = { name: patch.name, description: patch.description, visibility: patch.visibility, avatar_url: patch.avatarUrl, position_sharing_mode: patch.positionSharingMode };
+      const keys = Object.keys(fields).filter((key) => fields[key] !== undefined);
+      if (!keys.length) return this.squad(id);
+      const setClause = keys.map((key, index) => `${key} = $${index + 2}`).join(', ');
+      await query(`UPDATE squads SET ${setClause}, updated_at = now() WHERE id = $1`, [id, ...keys.map((key) => fields[key])]);
+      return this.squad(id);
+    },
+    async deleteSquad(id) {
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        await client.query('DELETE FROM squad_invites WHERE squad_id = $1', [id]);
+        await client.query('DELETE FROM squad_posts WHERE squad_id = $1', [id]);
+        await client.query('DELETE FROM squad_members WHERE squad_id = $1', [id]);
+        await client.query('DELETE FROM squads WHERE id = $1', [id]);
+        await client.query('COMMIT');
+      } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
+    },
+    async squadMembers(squadId) {
+      const result = await query(`SELECT m.squad_id AS "squadId", m.user_id AS "userId", m.role, m.created_at AS "createdAt", u.name, u.email FROM squad_members m JOIN users u ON u.id = m.user_id WHERE m.squad_id = $1 ORDER BY m.created_at ASC`, [squadId]);
+      return result.rows;
+    },
+    async addSquadMember(squadId, userId, role = 'member') {
+      await query(`INSERT INTO squad_members (squad_id, user_id, role, created_at) VALUES ($1,$2,$3, now()) ON CONFLICT (squad_id, user_id) DO NOTHING`, [squadId, userId, role]);
+      return this.squadMembership(squadId, userId);
+    },
+    async updateSquadMemberRole(squadId, userId, role) {
+      await query('UPDATE squad_members SET role = $3 WHERE squad_id = $1 AND user_id = $2', [squadId, userId, role]);
+      return this.squadMembership(squadId, userId);
+    },
+    async removeSquadMember(squadId, userId) { await query('DELETE FROM squad_members WHERE squad_id = $1 AND user_id = $2', [squadId, userId]); },
+    async listSquadPosts(squadId) {
+      const result = await query(`SELECT p.id, p.squad_id AS "squadId", p.user_id AS "userId", u.name, p.bet_id AS "betId", p.body, p.created_at AS "createdAt"
+        FROM squad_posts p JOIN users u ON u.id = p.user_id WHERE p.squad_id = $1 ORDER BY p.created_at ASC`, [squadId]);
+      return result.rows;
+    },
+    async createSquadPost({ id, squadId, userId, betId = null, body, createdAt }) {
+      const result = await query(`INSERT INTO squad_posts (id, squad_id, user_id, bet_id, body, created_at)
+        VALUES ($1,$2,$3,$4,$5,$6)
+        RETURNING id, squad_id AS "squadId", user_id AS "userId", bet_id AS "betId", body, created_at AS "createdAt"`, [id, squadId, userId, betId, body, createdAt]);
+      const user = await this.user(userId);
+      return { ...result.rows[0], name: user?.name || 'Rovva player' };
+    },
+    async squadPositions(squadId) {
+      const result = await query(`SELECT b.id, b.user_id AS "userId", u.name AS "user", b.event_id AS "eventId", b.outcome, b.odds,
+          b.stake_minor AS "stakeMinor", b.potential_return_minor AS "potentialReturnMinor", b.status,
+          b.accepted_at AS "acceptedAt", b.updated_at AS "updatedAt", b.settled_at AS "settledAt", b.settlement_reason AS "settlementReason",
+          e.home_team AS home, e.away_team AS away
+        FROM bets b
+        JOIN users u ON u.id = b.user_id
+        JOIN events e ON e.id = b.event_id
+        JOIN squads sq ON sq.id = $1
+        WHERE EXISTS (SELECT 1 FROM squad_members sm WHERE sm.squad_id = $1 AND sm.user_id = b.user_id)
+          AND (sq.position_sharing_mode = 'all' OR EXISTS (SELECT 1 FROM squad_posts sp WHERE sp.squad_id = $1 AND sp.bet_id = b.id))
+        ORDER BY b.accepted_at DESC`, [squadId]);
+      return result.rows.map((row) => ({ ...row, odds: Number(row.odds), stakeMinor: Number(row.stakeMinor), potentialReturnMinor: Number(row.potentialReturnMinor) }));
+    },
+    async createSquadInvite({ id, squadId, code, createdBy, createdAt }) {
+      const result = await query(`INSERT INTO squad_invites (id, squad_id, code, created_by, status, created_at) VALUES ($1,$2,$3,$4,'pending',$5) RETURNING id, squad_id AS "squadId", code, created_by AS "createdBy", status, created_at AS "createdAt"`, [id, squadId, code, createdBy, createdAt]);
+      return result.rows[0];
+    },
+    async squadInviteByCode(code) {
+      const result = await query(`SELECT id, squad_id AS "squadId", code, created_by AS "createdBy", status, created_at AS "createdAt", accepted_by AS "acceptedBy", accepted_at AS "acceptedAt" FROM squad_invites WHERE code = $1`, [code]);
+      return result.rows[0] || null;
+    },
+    async acceptSquadInvite(code, userId) {
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        const inviteResult = await client.query(`SELECT id, squad_id AS "squadId", status FROM squad_invites WHERE code = $1 FOR UPDATE`, [code]);
+        const invite = inviteResult.rows[0];
+        if (!invite) throw Object.assign(new Error('Invite not found.'), { statusCode: 404 });
+        if (invite.status !== 'pending') throw Object.assign(new Error('Invite is no longer valid.'), { statusCode: 409 });
+        await client.query(`UPDATE squad_invites SET status = 'accepted', accepted_by = $1, accepted_at = now() WHERE id = $2`, [userId, invite.id]);
+        await client.query(`INSERT INTO squad_members (squad_id, user_id, role, created_at) VALUES ($1,$2,'member', now()) ON CONFLICT (squad_id, user_id) DO NOTHING`, [invite.squadId, userId]);
+        await client.query('COMMIT');
+        return invite.squadId;
       } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
     },
   };

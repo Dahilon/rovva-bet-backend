@@ -4,9 +4,14 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "server": "node server/index.js",
-    "db:migrate": "node server/migrate.js",
-    "football:sync": "node server/footballIngest.js",
+    "logos:import": "node --env-file-if-exists=.env server/importTeamLogos.js",
+    "history:verify": "node --env-file-if-exists=.env server/verifyHistory.js",
+    "history:import": "node --env-file-if-exists=.env server/importHistory.js",
+    "assets:import": "node --env-file-if-exists=.env server/importAssets.js",
+    "replay": "node --env-file-if-exists=.env server/runReplay.js",
+    "server": "node --env-file-if-exists=.env server/index.js",
+    "db:migrate": "node --env-file-if-exists=.env server/migrate.js",
+    "football:sync": "node --env-file-if-exists=.env server/footballIngest.js",
     "test": "node --test",
     "db:down": "docker compose down"
   },

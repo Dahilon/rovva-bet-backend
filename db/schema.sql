@@ -114,7 +114,11 @@ CREATE TABLE squads (
   owner_id TEXT NOT NULL REFERENCES users(id),
   name TEXT NOT NULL,
   visibility TEXT NOT NULL,
-  created_at TIMESTAMPTZ NOT NULL
+  avatar_url TEXT,
+  description TEXT NOT NULL DEFAULT '',
+  position_sharing_mode TEXT NOT NULL DEFAULT 'all',
+  created_at TIMESTAMPTZ NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE TABLE squad_members (
@@ -123,6 +127,17 @@ CREATE TABLE squad_members (
   role TEXT NOT NULL,
   created_at TIMESTAMPTZ NOT NULL,
   PRIMARY KEY (squad_id, user_id)
+);
+
+CREATE TABLE squad_invites (
+  id TEXT PRIMARY KEY,
+  squad_id TEXT NOT NULL REFERENCES squads(id),
+  code TEXT NOT NULL UNIQUE,
+  created_by TEXT NOT NULL REFERENCES users(id),
+  status TEXT NOT NULL DEFAULT 'pending',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  accepted_by TEXT REFERENCES users(id),
+  accepted_at TIMESTAMPTZ
 );
 
 CREATE TABLE squad_posts (
@@ -141,3 +156,60 @@ CREATE TABLE audit_events (
   created_at TIMESTAMPTZ NOT NULL,
   metadata JSONB NOT NULL DEFAULT '{}'::jsonb
 );
+
+CREATE TABLE external_market_links (
+  provider TEXT NOT NULL CHECK (provider IN ('kalshi', 'polymarket')),
+  provider_event_id TEXT NOT NULL,
+  provider_market_id TEXT NOT NULL,
+  provider_series_ticker TEXT,
+  rovva_event_id TEXT REFERENCES events(id) ON DELETE SET NULL,
+  title TEXT,
+  outcome TEXT,
+  status TEXT,
+  metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (provider, provider_market_id)
+);
+
+CREATE INDEX external_market_links_rovva_event_idx ON external_market_links (rovva_event_id);
+
+CREATE TABLE market_price_history (
+  provider TEXT NOT NULL CHECK (provider IN ('kalshi', 'polymarket')),
+  provider_market_id TEXT NOT NULL,
+  outcome TEXT NOT NULL DEFAULT '',
+  observed_at TIMESTAMPTZ NOT NULL,
+  price NUMERIC(16, 8) NOT NULL CHECK (price >= 0 AND price <= 1),
+  resolution_seconds INTEGER,
+  volume NUMERIC(24, 8),
+  open_price NUMERIC(16, 8),
+  high_price NUMERIC(16, 8),
+  low_price NUMERIC(16, 8),
+  close_price NUMERIC(16, 8),
+  fetched_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (provider, provider_market_id, outcome, observed_at)
+);
+
+CREATE INDEX market_price_history_lookup_idx ON market_price_history (provider, provider_market_id, observed_at DESC);
+
+CREATE TABLE sportsbook_odds_snapshots (
+  provider TEXT NOT NULL,
+  provider_event_id TEXT NOT NULL,
+  sport_key TEXT,
+  league TEXT,
+  home_team TEXT,
+  away_team TEXT,
+  scheduled_at TIMESTAMPTZ,
+  market_key TEXT NOT NULL,
+  bookmaker_key TEXT NOT NULL,
+  bookmaker_name TEXT,
+  outcome_key TEXT,
+  outcome_name TEXT NOT NULL,
+  point NUMERIC(16, 8) NOT NULL DEFAULT 0,
+  decimal_odds NUMERIC(16, 8) NOT NULL CHECK (decimal_odds > 1),
+  observed_at TIMESTAMPTZ NOT NULL,
+  fetched_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  raw JSONB NOT NULL DEFAULT '{}'::jsonb,
+  PRIMARY KEY (provider, provider_event_id, market_key, bookmaker_key, outcome_name, point, observed_at)
+);
+
+CREATE INDEX sportsbook_odds_event_idx ON sportsbook_odds_snapshots (provider, provider_event_id, observed_at DESC);

@@ -7,7 +7,11 @@ export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE 
   const initial = {
     users: [{ id: 'demo-user', name: 'Demo Player', createdAt: '2026-09-27T12:00:00.000Z' }],
     wallets: [{ id: 'demo-wallet', userId: 'demo-user', currency: 'ETB', balanceMinor: 100000, openingBalanceMinor: 100000 }],
-    quotes: [], bets: [], ledger: [], settlements: [], squads: [], auditEvents: [],
+    quotes: [], bets: [], ledger: [], settlements: [],
+    squads: [{ id: 'demo-squad', ownerId: 'demo-user', name: 'Demo Squad', description: 'Seeded squad for the Skip Login demo path.', visibility: 'public', avatarUrl: null, positionSharingMode: 'all', createdAt: '2026-09-27T12:00:00.000Z', updatedAt: '2026-09-27T12:00:00.000Z' }],
+    squadMembers: [{ squadId: 'demo-squad', userId: 'demo-user', role: 'owner', createdAt: '2026-09-27T12:00:00.000Z' }],
+    squadInvites: [], squadPosts: [], auditEvents: [],
+    marketPriceHistory: [], externalMarketLinks: [], sportsbookOddsSnapshots: [],
   };
   let state = structuredClone(initial);
   if (persist && fs.existsSync(resolvedPath)) {
@@ -22,6 +26,38 @@ export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE 
   return {
     state,
     save,
+    async saveMarketPriceHistory(points) {
+      const byKey = new Map(state.marketPriceHistory.map((point) => [`${point.provider}:${point.marketId}:${point.outcome || ''}:${point.timestamp}`, point]));
+      for (const point of points) byKey.set(`${point.provider}:${point.marketId}:${point.outcome || ''}:${point.timestamp}`, { ...point, fetchedAt: new Date().toISOString() });
+      state.marketPriceHistory = [...byKey.values()].sort((a, b) => a.timestamp - b.timestamp).slice(-100000);
+      save();
+      return points.length;
+    },
+    async marketPriceHistory({ provider, marketId, start, end, limit = 10000 }) {
+      return state.marketPriceHistory.filter((point) => point.provider === provider && point.marketId === String(marketId) && (start == null || point.timestamp >= start) && (end == null || point.timestamp <= end)).sort((a, b) => a.timestamp - b.timestamp).slice(-limit);
+    },
+    async saveExternalMarkets(markets) {
+      const byKey = new Map(state.externalMarketLinks.map((market) => [`${market.provider}:${market.marketId}`, market]));
+      for (const market of markets) byKey.set(`${market.provider}:${market.marketId}`, { ...market, updatedAt: new Date().toISOString() });
+      state.externalMarketLinks = [...byKey.values()];
+      save();
+      return markets.length;
+    },
+    async externalMarkets({ provider, query = '', limit = 100 } = {}) {
+      return state.externalMarketLinks.filter((market) => (!provider || market.provider === provider) && (!query || `${market.title} ${market.eventTitle || ''}`.toLowerCase().includes(query.toLowerCase()))).slice(0, limit);
+    },
+    async saveSportsbookSnapshots(events) {
+      const snapshots = [];
+      for (const event of events) for (const market of event.markets || []) for (const outcome of market.outcomes || []) snapshots.push({ provider: event.provider, providerEventId: event.providerEventId, sportKey: event.sportKey, league: event.league, homeTeam: event.home, awayTeam: event.away, scheduledAt: event.scheduledAt, marketKey: market.key, bookmakerKey: market.bookmaker, bookmakerName: market.bookmakerName, outcomeKey: outcome.key, outcomeName: outcome.name, point: outcome.point ?? 0, decimalOdds: outcome.price, observedAt: market.updatedAt || event.fetchedAt, fetchedAt: event.fetchedAt, raw: outcome });
+      const byKey = new Map(state.sportsbookOddsSnapshots.map((row) => [`${row.provider}:${row.providerEventId}:${row.marketKey}:${row.bookmakerKey}:${row.outcomeName}:${row.point ?? ''}:${row.observedAt}`, row]));
+      for (const snapshot of snapshots) byKey.set(`${snapshot.provider}:${snapshot.providerEventId}:${snapshot.marketKey}:${snapshot.bookmakerKey}:${snapshot.outcomeName}:${snapshot.point ?? ''}:${snapshot.observedAt}`, snapshot);
+      state.sportsbookOddsSnapshots = [...byKey.values()].slice(-200000);
+      save();
+      return snapshots.length;
+    },
+    async sportsbookSnapshots({ provider = 'the-odds-api', eventId, limit = 10000 } = {}) {
+      return state.sportsbookOddsSnapshots.filter((row) => row.provider === provider && (!eventId || row.providerEventId === String(eventId))).slice(-limit);
+    },
     user(userId = 'demo-user') { return state.users.find((item) => item.id === userId) || null; },
     upsertUser(user) {
       const current = state.users.find((item) => item.id === user.id);
@@ -44,7 +80,7 @@ export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE 
     addAuditEvent(event) { state.auditEvents.unshift(event); save(); return event; },
     acceptBetTransaction({ bet, ledgerEntry, auditEvent }) {
       const currentWallet = wallet(bet.userId);
-      const duplicate = state.bets.find((item) => item.idempotencyKey === bet.idempotencyKey);
+      const duplicate = state.bets.find((item) => item.userId === bet.userId && item.idempotencyKey === bet.idempotencyKey);
       if (duplicate) return { duplicate: true, bet: duplicate, ledgerEntry: state.ledger.find((entry) => entry.betId === duplicate.id) || null, balanceMinor: currentWallet.balanceMinor };
       if (!currentWallet || currentWallet.balanceMinor < bet.stakeMinor) throw new Error('Insufficient demo balance.');
       const balanceAfterMinor = currentWallet.balanceMinor - bet.stakeMinor;
@@ -76,6 +112,99 @@ export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE 
     serializeWallet(userId = 'demo-user') {
       const current = wallet(userId);
       return { ...current, balance: fromMinorUnits(current.balanceMinor) };
+    },
+    listSquads(userId = 'demo-user') {
+      return state.squads
+        .filter((squad) => squad.visibility === 'public' || state.squadMembers.some((member) => member.squadId === squad.id && member.userId === userId))
+        .map((squad) => ({ ...squad, memberCount: state.squadMembers.filter((member) => member.squadId === squad.id).length, viewerRole: state.squadMembers.find((member) => member.squadId === squad.id && member.userId === userId)?.role || null }));
+    },
+    squad(id) { return state.squads.find((squad) => squad.id === id) || null; },
+    squadMembership(squadId, userId) { return state.squadMembers.find((member) => member.squadId === squadId && member.userId === userId) || null; },
+    createSquad({ id, ownerId, name, description, visibility, avatarUrl, positionSharingMode, createdAt }) {
+      const squad = { id, ownerId, name, description: description || '', visibility, avatarUrl: avatarUrl || null, positionSharingMode: positionSharingMode || 'all', createdAt, updatedAt: createdAt };
+      state.squads.unshift(squad);
+      state.squadMembers.push({ squadId: id, userId: ownerId, role: 'owner', createdAt });
+      save();
+      return squad;
+    },
+    updateSquad(id, patch) {
+      const squad = state.squads.find((item) => item.id === id);
+      if (!squad) return null;
+      if (patch.name !== undefined) squad.name = patch.name;
+      if (patch.description !== undefined) squad.description = patch.description;
+      if (patch.visibility !== undefined) squad.visibility = patch.visibility;
+      if (patch.avatarUrl !== undefined) squad.avatarUrl = patch.avatarUrl;
+      if (patch.positionSharingMode !== undefined) squad.positionSharingMode = patch.positionSharingMode;
+      squad.updatedAt = new Date().toISOString();
+      save();
+      return squad;
+    },
+    deleteSquad(id) {
+      state.squads = state.squads.filter((squad) => squad.id !== id);
+      state.squadMembers = state.squadMembers.filter((member) => member.squadId !== id);
+      state.squadInvites = state.squadInvites.filter((invite) => invite.squadId !== id);
+      state.squadPosts = state.squadPosts.filter((post) => post.squadId !== id);
+      save();
+    },
+    squadMembers(squadId) {
+      return state.squadMembers
+        .filter((member) => member.squadId === squadId)
+        .map((member) => { const memberUser = state.users.find((item) => item.id === member.userId); return { ...member, name: memberUser?.name || 'Rovva player', email: memberUser?.email || null }; });
+    },
+    addSquadMember(squadId, userId, role = 'member') {
+      if (!state.squadMembers.some((member) => member.squadId === squadId && member.userId === userId)) {
+        state.squadMembers.push({ squadId, userId, role, createdAt: new Date().toISOString() });
+        save();
+      }
+      return this.squadMembership(squadId, userId);
+    },
+    updateSquadMemberRole(squadId, userId, role) {
+      const member = state.squadMembers.find((item) => item.squadId === squadId && item.userId === userId);
+      if (member) { member.role = role; save(); }
+      return member || null;
+    },
+    removeSquadMember(squadId, userId) {
+      state.squadMembers = state.squadMembers.filter((member) => !(member.squadId === squadId && member.userId === userId));
+      save();
+    },
+    listSquadPosts(squadId) {
+      return state.squadPosts
+        .filter((post) => post.squadId === squadId)
+        .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt))
+        .map((post) => ({ ...post, name: state.users.find((user) => user.id === post.userId)?.name || 'Rovva player' }));
+    },
+    createSquadPost({ id, squadId, userId, betId = null, body, createdAt }) {
+      const post = { id, squadId, userId, betId, body, createdAt };
+      state.squadPosts.push(post);
+      save();
+      return { ...post, name: state.users.find((user) => user.id === userId)?.name || 'Rovva player' };
+    },
+    squadPositions(squadId) {
+      const squad = this.squad(squadId);
+      const memberIds = new Set(state.squadMembers.filter((member) => member.squadId === squadId).map((member) => member.userId));
+      const sharedBetIds = new Set(state.squadPosts.filter((post) => post.squadId === squadId && post.betId).map((post) => post.betId));
+      return state.bets
+        .filter((bet) => memberIds.has(bet.userId) && (squad?.positionSharingMode === 'all' || sharedBetIds.has(bet.id)))
+        .map((bet) => ({ ...bet, user: state.users.find((user) => user.id === bet.userId)?.name || 'Rovva player' }))
+        .sort((a, b) => new Date(b.acceptedAt || 0) - new Date(a.acceptedAt || 0));
+    },
+    createSquadInvite({ id, squadId, code, createdBy, createdAt }) {
+      const invite = { id, squadId, code, createdBy, status: 'pending', createdAt, acceptedBy: null, acceptedAt: null };
+      state.squadInvites.unshift(invite);
+      save();
+      return invite;
+    },
+    squadInviteByCode(code) { return state.squadInvites.find((invite) => invite.code === code) || null; },
+    acceptSquadInvite(code, userId) {
+      const invite = state.squadInvites.find((item) => item.code === code);
+      if (!invite) throw Object.assign(new Error('Invite not found.'), { statusCode: 404 });
+      if (invite.status !== 'pending') throw Object.assign(new Error('Invite is no longer valid.'), { statusCode: 409 });
+      invite.status = 'accepted';
+      invite.acceptedBy = userId;
+      invite.acceptedAt = new Date().toISOString();
+      this.addSquadMember(invite.squadId, userId, 'member');
+      save();
+      return invite.squadId;
     },
   };
 }

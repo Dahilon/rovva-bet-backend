@@ -1,0 +1,23 @@
+{
+  "soccer:eng.1:afcbournemouth": { "domain": "afcb.co.uk", "aliases": ["Bournemouth", "AFC Bournemouth"] },
+  "soccer:eng.1:liverpoolfc": { "domain": "liverpoolfc.com", "aliases": ["Liverpool"] },
+  "soccer:eng.1:liverpool": { "domain": "liverpoolfc.com" },
+  "soccer:eng.1:leedsunited": { "domain": "leedsunited.com", "aliases": ["Leeds United", "Leeds"] },
+  "soccer:eng.1:crystalpalace": { "domain": "cpfc.co.uk" },
+  "soccer:eng.1:manchestercity": { "domain": "mancity.com" },
+  "soccer:eng.1:sunderlandafc": { "domain": "safc.com", "aliases": ["Sunderland"] },
+  "soccer:eng.1:arsenal": { "domain": "arsenal.com" },
+  "soccer:eng.1:chelsea": { "domain": "chelseafc.com" },
+  "soccer:eng.1:tottenham": { "domain": "tottenhamhotspur.com", "aliases": ["Tottenham Hotspur"] },
+  "soccer:eng.1:newcastle": { "domain": "newcastleunited.com", "aliases": ["Newcastle United"] },
+  "soccer:eng.1:brighton": { "domain": "brightonandhovealbion.com", "aliases": ["Brighton & Hove Albion"] },
+  "soccer:eng.1:westham": { "domain": "whufc.com", "aliases": ["West Ham United"] },
+  "soccer:bra.1:saopaulofcsp": { "aliases": ["São Paulo"] },
+  "soccer:bra.1:scinternacionalrs": { "aliases": ["Internacional"] },
+  "soccer:ecu.1:csemelec": { "aliases": ["Emelec"] },
+  "soccer:ecu.1:libertadloja": { "aliases": ["Libertad (Ecuador)"] },
+  "soccer:usa.usl.1:unionomahasc": { "aliases": ["Union Omaha"] },
+  "soccer:usa.usl.1:oneknoxvillesc": { "aliases": ["One Knoxville"] },
+  "soccer:fra.1:psg": { "domain": "psg.fr", "aliases": ["Paris Saint-Germain"] },
+  "soccer:ger.1:leverkusen": { "domain": "bayer04.de", "aliases": ["Bayer Leverkusen"] }
+}
