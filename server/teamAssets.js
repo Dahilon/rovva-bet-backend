@@ -25,6 +25,8 @@ export function teamKey(event, name) {
   const mapped = leagueFor(event);
   return [mapped?.[0] || normalize(event.sport || event.sportName || 'soccer'), mapped?.[1] || `${league}.${normalize(event.country)}`, normalize(name)].join(':');
 }
+export const THUMBNAIL_WIDTHS = [64, 128];
+
 export function createTeamAssets(directory = process.env.ROVVA_ASSET_DIR || 'server/data/team-assets') {
   const root = path.resolve(directory);
   const file = path.join(root, 'registry.json');
@@ -65,6 +67,20 @@ export function createTeamAssets(directory = process.env.ROVVA_ASSET_DIR || 'ser
       if (!/^[a-f0-9]{64}\.(png|jpg|webp)$/.test(filename)) return null;
       const target = path.join(root, 'images', filename);
       return fs.existsSync(target) ? target : null;
+    },
+    // Crests are stored at full size but shown at tens of pixels, so clients ask for a small cached WebP.
+    async thumbnail(filename, width) {
+      const original = this.image(filename);
+      if (!original || !THUMBNAIL_WIDTHS.includes(width)) return null;
+      const target = path.join(root, 'images', 'thumbs', `${filename.replace(/\.[a-z]+$/, '')}-${width}.webp`);
+      if (fs.existsSync(target)) return target;
+      try {
+        const { default: sharp } = await import('sharp');
+        const bytes = await sharp(original).resize(width, width, { fit: 'inside', withoutEnlargement: true }).webp({ quality: 82 }).toBuffer();
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, bytes);
+        return target;
+      } catch { return null; }
     },
     storeImage(bytes, type) {
       const extension = imageExtension(bytes, type);

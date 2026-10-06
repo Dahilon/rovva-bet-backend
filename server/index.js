@@ -2,7 +2,7 @@ import http from 'node:http';
 import zlib from 'node:zlib';
 import fs from 'node:fs';
 import { createTeamAssets } from './teamAssets.js';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createMockSportsbookProvider } from '../src/providers/mockSportsbookProvider.js';
 import { createDevelopmentStore } from './store.js';
 import { createPostgresStore } from './postgresStore.js';
@@ -14,10 +14,11 @@ import { createMarketDataProviders, marketDataProviderInfo } from '../src/provid
 import { createTheOddsApiProvider } from '../src/providers/theOddsApiProvider.js';
 import { createSimulatedSportsbookProvider } from '../src/providers/simulatedSportsbookProvider.js';
 import { createHistoricalReplay } from './historicalReplay.js';
+import { toDetailEvent, toListEvent } from './eventViews.js';
 
 export const REAL_MONEY_ENABLED = false;
 
-const CORS_HEADERS = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'Content-Type, Idempotency-Key, Authorization', 'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS' };
+const CORS_HEADERS = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'Content-Type, Idempotency-Key, Authorization', 'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS', 'Access-Control-Expose-Headers': 'ETag' };
 const COMPRESS_MIN_BYTES = 1024;
 
 // Customers pay for every byte, so JSON is compressed whenever the client advertises support.
@@ -27,6 +28,13 @@ function json(res, status, payload) {
   const accepted = String(res.acceptEncoding || '');
   const encoding = body.length < COMPRESS_MIN_BYTES ? null : /\bbr\b/.test(accepted) ? 'br' : /\bgzip\b/.test(accepted) ? 'gzip' : null;
   const headers = { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS, Vary: 'Accept-Encoding' };
+  // Unchanged GET data revalidates to an empty 304 instead of re-sending the whole body.
+  if (status === 200 && res.cacheable) {
+    const etag = `"${createHash('sha1').update(body).digest('base64url')}"`;
+    headers.ETag = etag;
+    headers['Cache-Control'] = 'no-cache';
+    if (res.ifNoneMatch === etag) { res.writeHead(304, headers); res.end(); return; }
+  }
   if (!encoding) { res.writeHead(status, headers); res.end(body); return; }
   const compressed = encoding === 'br'
     ? zlib.brotliCompressSync(body, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } })
@@ -103,7 +111,8 @@ export function createRovvaRequestHandler(options = {}) {
       let replayAuditContext = null;
       try {
       if (req.method === 'GET' && parts[0] === 'api' && parts[1] === 'team-assets' && parts.length === 3) {
-        const file = teamAssets.image(parts[2]);
+        const width = Number(url.searchParams.get('w')) || 0;
+        const file = (width && await teamAssets.thumbnail(parts[2], width)) || teamAssets.image(parts[2]);
         if (!file) return json(res, 404, { error: 'Logo not found' });
         const type = file.endsWith('.png') ? 'image/png' : file.endsWith('.jpg') ? 'image/jpeg' : 'image/webp';
         res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'public, max-age=31536000, immutable', 'Access-Control-Allow-Origin': '*', 'X-Content-Type-Options': 'nosniff' });
@@ -185,11 +194,14 @@ export function createRovvaRequestHandler(options = {}) {
         if (url.searchParams.get('format') === 'csv') return csv(res, points);
         return json(res, 200, { provider: parts[2], marketId, points, count: points.length, fetchedCount: fetched.length, fetchedAt: now(), source: source.name });
       }
-      if (req.method === 'GET' && url.pathname === '/api/events') return json(res, 200, { provider: provider.name, events: enrichEvents(await provider.getEvents()) });
+      if (req.method === 'GET' && url.pathname === '/api/events') {
+        const events = enrichEvents(await provider.getEvents());
+        return json(res, 200, { provider: provider.name, events: url.searchParams.get('view') === 'list' ? events.map(toListEvent) : events });
+      }
       if (req.method === 'GET' && parts[0] === 'api' && parts[1] === 'events' && parts[3] === 'markets') return json(res, 200, { eventId: parts[2], markets: await provider.getMarkets(parts[2]) });
       if (req.method === 'GET' && parts[0] === 'api' && parts[1] === 'events' && parts[2]) {
         const event = await provider.getEvent(parts[2]);
-        return json(res, 200, { event: event ? enrichEvents([event])[0] : null });
+        return json(res, 200, { event: event ? toDetailEvent(enrichEvents([event])[0]) : null });
       }
       if (req.method === 'POST' && url.pathname === '/api/quotes') {
         const body = await readBody(req);
@@ -354,7 +366,8 @@ export function createRovvaRequestHandler(options = {}) {
   // Serialize local replay operations so a restart cannot switch wallets halfway
   // through an in-flight bet and simultaneous settlement reads cannot double pay.
   let pending = Promise.resolve();
-  const withEncoding = (handle) => (req, res) => { res.acceptEncoding = req.headers?.['accept-encoding']; return handle(req, res); };
+  // Only public market data is revalidated via ETag; account data is never marked cacheable.
+  const withEncoding = (handle) => (req, res) => { res.acceptEncoding = req.headers?.['accept-encoding']; res.cacheable = req.method === 'GET' && String(req.url || '').startsWith('/api/events'); res.ifNoneMatch = req.headers?.['if-none-match']; return handle(req, res); };
   return withEncoding(replay ? (req, res) => { const work = pending.then(() => route(req, res)); pending = work.catch(() => {}); return work; } : route);
 }
 

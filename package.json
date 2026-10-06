@@ -16,6 +16,7 @@
     "db:down": "docker compose down"
   },
   "dependencies": {
-    "pg": "^8.23.0"
+    "pg": "^8.23.0",
+    "sharp": "^0.35.5"
   }
 }
