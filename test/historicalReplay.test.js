@@ -38,6 +38,9 @@ test('complete books, timestamp batching, suspension gaps and no future observat
   assert.equal(marketAt(b, 300000).points.at(-1).home, null);
   assert.equal(marketAt(b, 300000).status, 'unavailable');
   assert.equal(marketAt(b, 300000).odds.home, 2);
+  const continuousDemo = marketAt(b, 300000, false, 'm', true);
+  assert.equal(continuousDemo.active, true);
+  assert.equal(continuousDemo.continuous, true);
   assert.equal(marketAt(b, 350000).active, true);
   assert.equal(marketAt(b, 350000).status, 'active');
   assert.equal(marketAt(b, 400000).active, false);

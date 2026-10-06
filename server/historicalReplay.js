@@ -37,6 +37,21 @@ const replayTimelines = {
 
 export function createHistoricalReplay({ archive = createArchive(process.env.ROVVA_HISTORY_DIR), directory = process.env.ROVVA_REPLAY_DIR || 'server/data/replay', wallNow = Date.now } = {}) {
   const bundles = archive.bundles().filter(b => b.replayable);
+  // Small in-memory archives used by the request-handler tests only need to
+  // provide bundles. Production archives expose rawFile() for market metadata.
+  const marketDefinitions = typeof archive.rawFile === 'function'
+    ? readJson(archive.rawFile('oddspapi', '/markets', {}), null)?.payload || []
+    : [];
+  for (const bundle of bundles) for (const market of bundle.markets) {
+    const definition = marketDefinitions.find(item => String(item.marketId) === String(market.providerMarketId));
+    if (market.line == null && Number.isFinite(Number(definition?.handicap))) market.line = Number(definition.handicap);
+    if (!market.type && definition?.marketType) market.type = definition.marketType;
+    if (!market.period && definition?.period) market.period = definition.period;
+    // Minimal in-memory fixtures may omit the catalogue definition. Their
+    // selected two/three-way market is still unambiguously a full-time result.
+    if (market.id === bundle.selectedMarketId && !market.type && market.outcomes?.every(outcome => outcome.key)) market.type = '1x2';
+    if (market.id === bundle.selectedMarketId && !market.period) market.period = 'fulltime';
+  }
   const root = path.resolve(directory);
   let run = readJson(path.join(root, 'current.json'), null);
   let backing;
@@ -84,7 +99,8 @@ export function createHistoricalReplay({ archive = createArchive(process.env.ROV
     const override = run?.overrides[bundle.id];
     const timeMs = run?.timeMs ?? 0;
     const finished = timeMs >= bundle.endMs;
-    const market = marketAt(bundle, timeMs, override?.suspended);
+    const continuousDemo = bundle.providerFixtureId === 'id1000001772221284';
+    const market = marketAt(bundle, timeMs, override?.suspended, bundle.selectedMarketId, continuousDemo);
     const cancelled = finished && (override?.result ? override.result === 'CANCELLED' : market.outcomes.every(o => ['CANCELLED', 'PUSH'].includes(o.result)));
     const winner = finished ? override?.result && ['home', 'draw', 'away'].includes(override.result) ? override.result : market.outcomes.find(o => o.result === 'WIN')?.key : null;
     const participants = bundle.participants.map(p => ({ ...p, asset: archive.registry.entities[p.id]?.asset || null }));
@@ -99,6 +115,7 @@ export function createHistoricalReplay({ archive = createArchive(process.env.ROV
       : null;
     const replayScore = finished ? bundle.score : timeMs >= bundle.startMs && currentScore ? `${currentScore.home}–${currentScore.away}` : null;
     const matchClock = !finished && timeMs >= bundle.startMs ? `${Math.min(90, matchMinute)}′` : null;
+    const availableMarkets = replayMarkets(bundle, timeMs, override?.suspended, finished);
     return { id: bundle.id, provider: bundle.provider, replay: true, replayRunId: run?.id, replayTime: now(),
       sport: bundle.sport, sportName: bundle.sport, competitionName: bundle.league, league: bundle.league, country: bundle.country,
       home: participants[0].name, away: participants[1].name, participants, scheduledAt: bundle.scheduledAt, startsAt: matchClock ? `Live · ${matchClock}` : bundle.scheduledAt,
@@ -106,14 +123,58 @@ export function createHistoricalReplay({ archive = createArchive(process.env.ROV
       // a suspended/unavailable betting market.
       status: cancelled ? 'void' : finished ? 'final' : timeMs >= bundle.startMs ? 'live' : 'scheduled',
       marketStatus: market.status,
-      odds: market.odds, outcomeKeys: market.outcomes.map(o => o.key), markets: 1, resultOutcome: cancelled ? null : winner,
+      odds: market.odds, outcomeKeys: market.outcomes.map(o => o.key), markets: availableMarkets.length, resultOutcome: cancelled ? null : winner,
       finalScore: finished ? bundle.score : null, score: replayScore, finishedAt: finished ? new Date(bundle.endMs).toISOString() : null,
-      historySource: `Recorded ${market.bookmaker} odds`, historyKind: 'recorded', probabilityHistory: market.points,
+      historySource: market.continuous ? `Recorded ${market.bookmaker} odds · continuous demo execution` : `Recorded ${market.bookmaker} odds`, historyKind: 'recorded', probabilityHistory: market.points,
+      availableMarkets,
       matchEvents: visibleMatchEvents.map(item => ({ ...item, time: `${item.minute}′` })),
       matchEventSource: timeline?.source || null, matchEventSourceUrl: timeline?.sourceUrl || null,
       replayMinute: matchClock,
       oddsSource: `Historical replay · ${market.bookmaker}`, cashoutPolicy: 'stake-90-percent-v1', marketAvailable: market.active,
     };
+  }
+  function replayMarkets(bundle, timeMs, suspended, finished) {
+    const continuousDemo = bundle.providerFixtureId === 'id1000001772221284';
+    const anchor = bundle.markets.find(m => m.id === bundle.selectedMarketId);
+    const supported = new Map([
+      ['1x2', ['MATCH_RESULT', 'Match result']],
+      ['doublechance', ['DOUBLE_CHANCE', 'Double chance']],
+      ['drawnobet', ['DRAW_NO_BET', 'Draw no bet']],
+      ['totals', ['TOTAL_GOALS', 'Total goals']],
+      ['teamtotals-team1', ['TEAM_TOTAL_GOALS_HOME', 'Home team goals']],
+      ['teamtotals-team2', ['TEAM_TOTAL_GOALS_AWAY', 'Away team goals']],
+      ['bothteamsscore', ['BOTH_TEAMS_TO_SCORE', 'Both teams to score']],
+    ]);
+    const score = String(bundle.score || '').split(/[–-]/).map(Number);
+    const [homeGoals, awayGoals] = score;
+    return bundle.markets.filter(m => m.bookmaker === anchor?.bookmaker && m.period === 'fulltime' && supported.has(m.type) &&
+      m.outcomes.length >= 2 && m.outcomes.every(o => (o.playerId == null || o.playerId === '0') && o.observations.length) &&
+      (!['totals', 'teamtotals-team1', 'teamtotals-team2'].includes(m.type) || Number.isFinite(m.line) && Math.abs(Math.abs(m.line % 1) - 0.5) < 1e-9))
+      .map(m => {
+        const [type, label] = supported.get(m.type);
+        const snapshot = marketAt(bundle, timeMs, suspended, m.id, continuousDemo);
+        const selections = m.outcomes.map(outcome => {
+          let name = outcome.name;
+          const normalized = String(name).toLowerCase();
+          if (m.type === '1x2') name = outcome.key === 'home' ? bundle.participants[0].name : outcome.key === 'away' ? bundle.participants[1].name : 'Draw';
+          else if (m.type === 'doublechance') name = ({ '1x': `${bundle.participants[0].name} or Draw`, '12': `${bundle.participants[0].name} or ${bundle.participants[1].name}`, '2x': `${bundle.participants[1].name} or Draw` })[normalized] || name;
+          else if (m.type === 'drawnobet') name = outcome.key === 'home' || normalized === '1' ? bundle.participants[0].name : bundle.participants[1].name;
+          else if (m.type === 'totals') name = `${outcome.name} ${m.line}`;
+          else if (m.type === 'teamtotals-team1') name = `${bundle.participants[0].name} ${outcome.name} ${m.line}`;
+          else if (m.type === 'teamtotals-team2') name = `${bundle.participants[1].name} ${outcome.name} ${m.line}`;
+          else if (m.type === 'bothteamsscore') name = `Both teams to score: ${outcome.name}`;
+          let result = outcome.result;
+          if (result === 'UNDECIDED' && m.type === 'bothteamsscore' && Number.isFinite(homeGoals) && Number.isFinite(awayGoals)) {
+            result = (homeGoals > 0 && awayGoals > 0) === (normalized === 'yes') ? 'WIN' : 'LOSE';
+          }
+          const outcomeKey = outcome.key || normalized.replaceAll(' ', '_');
+          return { id: outcome.id || `${m.id}:${outcomeKey}`, outcome: outcomeKey, label: name, odds: snapshot.odds[outcomeKey] || null, result };
+        });
+        const fullySettled = selections.every(s => ['WIN', 'LOSE', 'PUSH', 'CANCELLED'].includes(s.result));
+        return { id: m.id, type, label: m.line == null ? label : `${label} · ${m.line}`, period: m.period, line: m.line,
+          status: finished ? fullySettled ? 'settled' : 'unavailable' : snapshot.status, active: !finished && snapshot.active,
+          bookmaker: m.bookmaker, selections: finished && !fullySettled ? [] : selections };
+      }).filter(m => m.selections.length);
   }
   function settleRecorded() {
     if (!run) return;
@@ -122,10 +183,11 @@ export function createHistoricalReplay({ archive = createArchive(process.env.ROV
       const bundle = bundles.find(b => b.id === bet.eventId);
       if (!bundle || run.timeMs < bundle.endMs) continue;
       const override = run.overrides[bundle.id]?.result;
-      const market = bundle.markets.find(m => m.id === bundle.selectedMarketId);
-      const raw = override === 'CANCELLED' ? 'CANCELLED' : override ? (override === bet.outcome ? 'WIN' : 'LOSE') : market.outcomes.find(o => o.key === bet.outcome)?.result;
+      const market = bundle.markets.find(m => m.id === (bet.marketId || bundle.selectedMarketId));
+      const selected = market?.outcomes.find(o => o.id === bet.selectionId || o.key === bet.outcome || String(o.name || '').toLowerCase() === String(bet.outcome).toLowerCase());
+      const raw = override === 'CANCELLED' ? 'CANCELLED' : override && market?.id === bundle.selectedMarketId ? (override === bet.outcome ? 'WIN' : 'LOSE') : selected?.result;
       const result = finalResult(raw);
-      // Unknown and half settlements stay pending: not supported by this 1X2 slice.
+      // Markets without a source settlement remain open rather than being guessed.
       if (!result) continue;
       const outcome = settleBetApplication({ bet, result, balance: backing.wallet(bet.userId).balanceMinor / 100, existingLedger: backing.ledger(bet.userId), idFactory, now: now(), reason: override ? 'Explicit replay scenario override' : `Imported result ${bundle.resultVersion}` });
       backing.settleBetTransaction({ ...outcome, auditEvent: { id: idFactory('AUDIT'), action: 'replay.settlement', entityId: bet.id, runId: run.id, createdAt: now() } });
@@ -203,22 +265,34 @@ export function createHistoricalReplay({ archive = createArchive(process.env.ROV
       return selected ? [eventFor(selected)] : [];
     },
     async getEvent(id) { const bundle = bundles.find(b => b.id === id); if (!bundle) fail('Fixture not found in the local archive.'); return eventFor(bundle); },
-    async getMarkets(id) { const e = await this.getEvent(id); return e.outcomeKeys.map(outcome => ({ id: `${id}-result`, eventId: id, outcome, odds: e.odds[outcome], type: 'match_result', selectionId: `${id}:${outcome}` })); },
+    async getMarkets(id) { const e = await this.getEvent(id); return e.availableMarkets || []; },
     async getQuote(selectionIds) {
-      const selection = String(selectionIds[0] || ''); const split = selection.lastIndexOf(':');
-      const eventId = selection.slice(0, split); const outcome = selection.slice(split + 1);
+      const selection = String(selectionIds[0] || ''); let [eventId, marketId, selectionId] = selection.split(':');
       const event = await this.getEvent(eventId);
       if (!run) fail('No historical match replay is active.');
-      if (!event.marketAvailable) fail(marketUnavailableError(event));
-      if (!(event.odds[outcome] > 1)) fail('No valid recorded price is available for this outcome.');
-      return { id: idFactory('QUOTE'), eventId, outcome, odds: event.odds[outcome], quotedAt: now(), expiresAt: new Date(run.timeMs + 60000).toISOString(), runId: run.id };
+      // Older homepage cards submit eventId:home/draw/away. Resolve those to
+      // the archived market IDs too, so every entry point shares quote rules.
+      if (!selectionId && ['home', 'draw', 'away'].includes(marketId)) {
+        const legacyOutcome = marketId;
+        const resultMarket = event.availableMarkets.find(item => item.type === 'MATCH_RESULT');
+        const resultSelection = resultMarket?.selections.find(item => item.outcome === legacyOutcome);
+        marketId = resultMarket?.id;
+        selectionId = resultSelection?.id;
+      }
+      const market = event.availableMarkets.find(item => item.id === marketId);
+      const pick = market?.selections.find(item => item.id === selectionId);
+      if (!market?.active || !(pick?.odds > 1)) fail(market?.status === 'suspended' ? 'Market is suspended. No bet was placed.' : 'Recorded market price is unavailable. No bet was placed.');
+      return { id: idFactory('QUOTE'), eventId, marketId, selectionId, marketType: market.type, period: market.period, line: market.line,
+        outcome: pick.outcome, selectionLabel: pick.label, odds: pick.odds, quotedAt: now(), expiresAt: new Date(run.timeMs + 60000).toISOString(), runId: run.id };
     },
     async placeBet(request) {
       const quote = backing.quote(request.quoteId);
       const event = await this.getEvent(request.eventId);
       if (!run) fail('No historical match replay is active.');
-      if (!event.marketAvailable) fail(marketUnavailableError(event));
-      if (!quote || quote.runId !== run.id || Date.parse(quote.expiresAt) <= run.timeMs || quote.odds !== event.odds[request.outcome]) fail('Quote expired or price changed. Request a fresh quote.');
+      const market = event.availableMarkets.find(item => item.id === request.marketId);
+      const pick = market?.selections.find(item => item.id === request.selectionId);
+      if (!market?.active) fail(market?.status === 'suspended' ? 'Market is suspended. No bet was placed.' : 'Recorded market price is unavailable. No bet was placed.');
+      if (!quote || quote.runId !== run.id || Date.parse(quote.expiresAt) <= run.timeMs || quote.odds !== pick?.odds) fail('Quote expired or price changed. Request a fresh quote.');
       return { providerBetId: idFactory('REPLAY-BET'), status: 'accepted', acceptedAt: now() };
     },
     async getBetStatus(id) { return backing.state.bets.find(b => b.providerBetId === id) || null; },

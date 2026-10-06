@@ -1,4 +1,5 @@
 import http from 'node:http';
+import zlib from 'node:zlib';
 import fs from 'node:fs';
 import { createTeamAssets } from './teamAssets.js';
 import { randomUUID } from 'node:crypto';
@@ -16,9 +17,22 @@ import { createHistoricalReplay } from './historicalReplay.js';
 
 export const REAL_MONEY_ENABLED = false;
 
+const CORS_HEADERS = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'Content-Type, Idempotency-Key, Authorization', 'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS' };
+const COMPRESS_MIN_BYTES = 1024;
+
+// Customers pay for every byte, so JSON is compressed whenever the client advertises support.
+// Responses to clients that send no Accept-Encoding (tests, scripts) stay plain.
 function json(res, status, payload) {
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'Content-Type, Idempotency-Key, Authorization', 'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS' });
-  res.end(JSON.stringify(payload));
+  const body = Buffer.from(JSON.stringify(payload));
+  const accepted = String(res.acceptEncoding || '');
+  const encoding = body.length < COMPRESS_MIN_BYTES ? null : /\bbr\b/.test(accepted) ? 'br' : /\bgzip\b/.test(accepted) ? 'gzip' : null;
+  const headers = { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS, Vary: 'Accept-Encoding' };
+  if (!encoding) { res.writeHead(status, headers); res.end(body); return; }
+  const compressed = encoding === 'br'
+    ? zlib.brotliCompressSync(body, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } })
+    : zlib.gzipSync(body, { level: 6 });
+  res.writeHead(status, { ...headers, 'Content-Encoding': encoding, 'Content-Length': compressed.length });
+  res.end(compressed);
 }
 
 function csv(res, rows) {
@@ -179,8 +193,9 @@ export function createRovvaRequestHandler(options = {}) {
       }
       if (req.method === 'POST' && url.pathname === '/api/quotes') {
         const body = await readBody(req);
-        replayAuditContext = { action: 'quote.rejected', requestId: body.clientAttemptId || idFactory('REQ'), eventId: body.eventId, outcome: body.outcome, displayedSelection: body.displayedSelection || null, displayedOdds: body.displayedOdds ?? null };
-        const quote = await provider.getQuote([`${body.eventId}:${body.outcome}`]);
+        replayAuditContext = { action: 'quote.rejected', requestId: body.clientAttemptId || idFactory('REQ'), eventId: body.eventId, marketId: body.marketId || null, selectionId: body.selectionId || null, outcome: body.outcome, displayedSelection: body.displayedSelection || null, displayedOdds: body.displayedOdds ?? null };
+        const providerSelection = body.marketId && body.selectionId ? `${body.eventId}:${body.marketId}:${body.selectionId}` : `${body.eventId}:${body.outcome}`;
+        const quote = await provider.getQuote([providerSelection]);
         const event = await provider.getEvent(body.eventId);
         teamAssets.remember([event]);
         await store.addQuote(quote, event);
@@ -190,24 +205,24 @@ export function createRovvaRequestHandler(options = {}) {
       }
       if (req.method === 'POST' && url.pathname === '/api/bets') {
         const body = await readBody(req);
-        replayAuditContext = { action: 'bet.rejected', requestId: body.clientAttemptId || idFactory('REQ'), eventId: body.eventId, outcome: body.outcome, displayedSelection: body.displayedSelection || null, displayedOdds: body.displayedOdds ?? null, quoteId: body.quoteId || null };
+        replayAuditContext = { action: 'bet.rejected', requestId: body.clientAttemptId || idFactory('REQ'), eventId: body.eventId, marketId: body.marketId || null, selectionId: body.selectionId || null, outcome: body.outcome, displayedSelection: body.displayedSelection || null, displayedOdds: body.displayedOdds ?? null, quoteId: body.quoteId || null };
         const idempotencyKey = body.idempotencyKey || req.headers['idempotency-key'];
         if (!idempotencyKey) throw Object.assign(new Error('Idempotency-Key is required.'), { statusCode: 400 });
         const bets = await store.bets(userId);
         const duplicate = bets.find((bet) => bet.idempotencyKey === idempotencyKey);
         if (duplicate) { replayAuditContext = null; return json(res, 200, { duplicate: true, bet: publicBetWithAssets(duplicate), wallet: await store.serializeWallet(userId) }); }
         const quote = await store.quote(body.quoteId);
-        if (!quote || quote.eventId !== body.eventId || quote.outcome !== body.outcome) throw Object.assign(new Error('Quote is missing or does not match the selection.'), { statusCode: 400 });
+        if (!quote || quote.eventId !== body.eventId || quote.outcome !== body.outcome || (body.marketId && quote.marketId !== body.marketId) || (body.selectionId && quote.selectionId !== body.selectionId)) throw Object.assign(new Error('Quote is missing or does not match the selection.'), { statusCode: 400 });
         replayAuditContext.quoteId = quote.id;
         replayAuditContext.odds = quote.odds;
         const event = await provider.getEvent(quote.eventId);
-        const canonicalSelection = quote.outcome === 'home' ? event.home : quote.outcome === 'away' ? event.away : quote.outcome === 'draw' ? 'Draw' : null;
+        const canonicalSelection = quote.selectionLabel || (quote.outcome === 'home' ? event.home : quote.outcome === 'away' ? event.away : quote.outcome === 'draw' ? 'Draw' : null);
         replayAuditContext.canonicalSelection = canonicalSelection;
         if (body.displayedSelection && body.displayedSelection !== canonicalSelection) throw Object.assign(new Error('The displayed selection no longer matches the selected outcome. Review the slip; no bet was placed.'), { statusCode: 409 });
         if (body.displayedOdds != null && Number(body.displayedOdds) !== Number(quote.odds)) throw Object.assign(new Error('The displayed price changed. Review the updated odds; no bet was placed.'), { statusCode: 409 });
-        const providerBet = await provider.placeBet({ quoteId: quote.id, eventId: quote.eventId, outcome: quote.outcome, stake: body.stake });
+        const providerBet = await provider.placeBet({ quoteId: quote.id, eventId: quote.eventId, outcome: quote.outcome, marketId: quote.marketId, selectionId: quote.selectionId, stake: body.stake });
         const wallet = await store.wallet(userId);
-        const result = placeBet({ selection: { eventId: quote.eventId, outcome: quote.outcome, odds: quote.odds }, stake: body.stake, availableBalance: fromMinorUnits(wallet.balanceMinor), existingBets: bets, existingLedger: await store.ledger(userId), idFactory, idempotencyKey, now: now(), providerBetId: providerBet.providerBetId, quoteId: quote.id });
+        const result = placeBet({ selection: { eventId: quote.eventId, outcome: quote.outcome, odds: quote.odds, marketId: quote.marketId, selectionId: quote.selectionId, marketType: quote.marketType, period: quote.period, line: quote.line, selectionLabel: quote.selectionLabel }, stake: body.stake, availableBalance: fromMinorUnits(wallet.balanceMinor), existingBets: bets, existingLedger: await store.ledger(userId), idFactory, idempotencyKey, now: now(), providerBetId: providerBet.providerBetId, quoteId: quote.id });
         const bet = { ...result.bet, userId };
         const persisted = await store.acceptBetTransaction({ bet, ledgerEntry: result.ledgerEntry, auditEvent: { id: idFactory('AUDIT'), action: 'bet.accepted', entityId: bet.id, runId: replay?.info().run?.id, requestId: replayAuditContext.requestId, eventId: quote.eventId, outcome: quote.outcome, canonicalSelection, displayedSelection: replayAuditContext.displayedSelection, displayedOdds: replayAuditContext.displayedOdds, quoteId: quote.id, odds: quote.odds, createdAt: now() } });
         replayAuditContext = null;
@@ -339,7 +354,8 @@ export function createRovvaRequestHandler(options = {}) {
   // Serialize local replay operations so a restart cannot switch wallets halfway
   // through an in-flight bet and simultaneous settlement reads cannot double pay.
   let pending = Promise.resolve();
-  return replay ? (req, res) => { const work = pending.then(() => route(req, res)); pending = work.catch(() => {}); return work; } : route;
+  const withEncoding = (handle) => (req, res) => { res.acceptEncoding = req.headers?.['accept-encoding']; return handle(req, res); };
+  return withEncoding(replay ? (req, res) => { const work = pending.then(() => route(req, res)); pending = work.catch(() => {}); return work; } : route);
 }
 
 export function createRovvaServer(options = {}) {

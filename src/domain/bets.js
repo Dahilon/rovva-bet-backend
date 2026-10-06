@@ -5,9 +5,10 @@ export const MIN_STAKE_MINOR = 10 * 100;
 export const MAX_STAKE_MINOR = 500 * 100;
 
 export function validateSelection(selection) {
-  if (!selection?.eventId || !['home', 'draw', 'away'].includes(selection.outcome)) {
-    throw new Error('Choose a valid event and outcome.');
+  if (!selection?.eventId || typeof selection.outcome !== 'string' || !selection.outcome.trim()) {
+    throw new Error('Choose a valid event and selection.');
   }
+  if (selection.marketId && !selection.selectionId) throw new Error('A market selection ID is required.');
   const odds = Number(selection.odds);
   if (!Number.isFinite(odds) || odds <= 1) throw new Error('Selection odds are invalid.');
   return { ...selection, odds };
@@ -38,6 +39,12 @@ export function createBet({ selection, stake, availableBalance, id, idempotencyK
     quoteId,
     eventId: validSelection.eventId,
     outcome: validSelection.outcome,
+    marketId: validSelection.marketId || null,
+    selectionId: validSelection.selectionId || null,
+    marketType: validSelection.marketType || 'MATCH_RESULT',
+    period: validSelection.period || 'FULL_MATCH',
+    line: validSelection.line ?? null,
+    selectionLabel: validSelection.selectionLabel || validSelection.outcome,
     odds: validSelection.odds,
     stakeMinor,
     potentialReturnMinor,

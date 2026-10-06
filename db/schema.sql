@@ -43,7 +43,9 @@ CREATE TABLE markets (
   event_id TEXT NOT NULL REFERENCES events(id),
   provider_market_id TEXT,
   type TEXT NOT NULL,
-  status TEXT NOT NULL
+  status TEXT NOT NULL,
+  period TEXT NOT NULL DEFAULT 'FULL_MATCH',
+  line NUMERIC(12, 4)
 );
 
 CREATE TABLE selections (
@@ -51,6 +53,12 @@ CREATE TABLE selections (
   market_id TEXT NOT NULL REFERENCES markets(id),
   provider_selection_id TEXT,
   outcome TEXT NOT NULL,
+  market_id TEXT REFERENCES markets(id),
+  selection_id TEXT REFERENCES selections(id),
+  market_type TEXT NOT NULL DEFAULT 'MATCH_RESULT',
+  period TEXT NOT NULL DEFAULT 'FULL_MATCH',
+  line NUMERIC(12, 4),
+  selection_label TEXT,
   label TEXT NOT NULL
 );
 

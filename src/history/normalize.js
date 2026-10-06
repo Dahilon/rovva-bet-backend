@@ -39,7 +39,7 @@ export function normalizeHistory({ fixture, history, scores, settlements, defini
             result: settlements.markets?.[sourceMarketId]?.outcomes?.[sourceOutcomeId]?.players?.[playerId]?.result || 'UNDECIDED' });
         }
       }
-      markets.push({ id: marketId, bookmaker, providerMarketId: sourceMarketId, name: sourceDefinition?.marketName || sourceMarketId, period: sourceDefinition?.period, type: sourceDefinition?.marketType, outcomes });
+      markets.push({ id: marketId, bookmaker, providerMarketId: sourceMarketId, name: sourceDefinition?.marketName || sourceMarketId, period: sourceDefinition?.period, type: sourceDefinition?.marketType, line: Number.isFinite(Number(sourceDefinition?.handicap)) ? Number(sourceDefinition.handicap) : null, outcomes });
     }
   }
   const selected = bookmakers.map(book => markets.find(m => m.bookmaker === book && m.providerMarketId === String(definition?.marketId) && m.outcomes.length === definition?.outcomes.length && m.outcomes.every(o => o.playerId === '0' && o.key && o.observations.length))).find(Boolean);
@@ -54,27 +54,34 @@ export function normalizeHistory({ fixture, history, scores, settlements, defini
 }
 
 // Batch simultaneous ticks before calculating complete books. No future lookup.
-export function marketAt(bundle, timeMs, forcedSuspended = false) {
-  const market = bundle.markets.find(m => m.id === bundle.selectedMarketId);
+export function marketAt(bundle, timeMs, forcedSuspended = false, marketId = bundle.selectedMarketId, allowContinuousDemo = false) {
+  const market = bundle.markets.find(m => m.id === marketId);
   if (!market) return { odds: {}, points: [], active: false, status: 'unavailable', outcomes: [] };
-  const ticks = market.outcomes.flatMap(o => o.observations.map(p => ({ ...p, key: o.key }))).filter(p => p.timeMs <= Math.min(timeMs, bundle.endMs)).sort((a, b) => a.timeMs - b.timeMs);
+  const keyFor = outcome => outcome.key || outcome.id;
+  const ticks = market.outcomes.flatMap(o => o.observations.map(p => ({ ...p, key: keyFor(o) }))).filter(p => p.timeMs <= Math.min(timeMs, bundle.endMs)).sort((a, b) => a.timeMs - b.timeMs);
   const latest = {};
+  let lastComplete = null;
   const points = new Map();
   for (let i = 0; i < ticks.length;) {
     const at = ticks[i].timeMs;
     while (i < ticks.length && ticks[i].timeMs === at) { latest[ticks[i].key] = ticks[i]; i++; }
-    const complete = market.outcomes.every(o => latest[o.key]?.active);
+    const complete = market.outcomes.every(o => latest[keyFor(o)]?.active);
+    if (complete) lastComplete = Object.fromEntries(market.outcomes.map(o => [keyFor(o), latest[keyFor(o)].decimalOdds]));
     const point = { time: Math.floor(at / 1000) };
-    const total = complete ? market.outcomes.reduce((sum, o) => sum + 1 / latest[o.key].decimalOdds, 0) : 0;
-    for (const o of market.outcomes) point[o.key] = complete ? 100 / latest[o.key].decimalOdds / total : null;
+    const total = complete ? market.outcomes.reduce((sum, o) => sum + 1 / latest[keyFor(o)].decimalOdds, 0) : 0;
+    for (const o of market.outcomes) point[keyFor(o)] = complete ? 100 / latest[keyFor(o)].decimalOdds / total : null;
     points.set(point.time, point);
   }
+  const continuous = allowContinuousDemo && timeMs < bundle.endMs && !forcedSuspended && lastComplete;
   const status = timeMs >= bundle.endMs ? 'settled'
     : forcedSuspended ? 'suspended'
-      : market.outcomes.every(o => latest[o.key]?.active) ? 'active' : 'unavailable';
+      : market.outcomes.every(o => latest[keyFor(o)]?.active) || continuous ? 'active' : 'unavailable';
   // Retain the last recorded prices for display while unavailable, but callers
   // must gate quote creation on `active` (not on whether a price is present).
-  const odds = Object.fromEntries(market.outcomes.map(o => [o.key,
-    Number.isFinite(latest[o.key]?.decimalOdds) && latest[o.key].decimalOdds > 1 ? latest[o.key].decimalOdds : null]));
-  return { bookmaker: market.bookmaker, outcomes: market.outcomes, active: status === 'active', status, odds, points: [...points.values()] };
+  const odds = Object.fromEntries(market.outcomes.map(o => {
+    const current = latest[keyFor(o)]?.decimalOdds;
+    const carried = lastComplete?.[keyFor(o)];
+    return [keyFor(o), Number.isFinite(current) && current > 1 ? current : Number.isFinite(carried) && carried > 1 ? carried : null];
+  }));
+  return { bookmaker: market.bookmaker, outcomes: market.outcomes, active: status === 'active', status, odds, points: [...points.values()], continuous: Boolean(continuous) };
 }
