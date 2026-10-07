@@ -10,7 +10,7 @@ export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE 
     quotes: [], bets: [], ledger: [], settlements: [],
     squads: [{ id: 'demo-squad', ownerId: 'demo-user', name: 'Demo Squad', description: 'Seeded squad for the Skip Login demo path.', visibility: 'public', avatarUrl: null, positionSharingMode: 'all', createdAt: '2026-09-27T12:00:00.000Z', updatedAt: '2026-09-27T12:00:00.000Z' }],
     squadMembers: [{ squadId: 'demo-squad', userId: 'demo-user', role: 'owner', createdAt: '2026-09-27T12:00:00.000Z' }],
-    squadInvites: [], squadPosts: [], auditEvents: [],
+    squadInvites: [], squadPosts: [], matchChatMessages: [], auditEvents: [],
     marketPriceHistory: [], externalMarketLinks: [], sportsbookOddsSnapshots: [],
   };
   let state = structuredClone(initial);
@@ -178,6 +178,25 @@ export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE 
       state.squadPosts.push(post);
       save();
       return { ...post, name: state.users.find((user) => user.id === userId)?.name || 'Rovva player' };
+    },
+    // Match chat. `seq` is a per-store counter so clients can ask only for messages newer than the last one they saw.
+    listMatchChat(eventId, { after = 0, limit = 30 } = {}) {
+      const all = state.matchChatMessages.filter((message) => message.eventId === eventId);
+      const page = after > 0 ? all.filter((message) => message.seq > after).slice(0, limit) : all.slice(-limit);
+      return page.map((message) => ({ ...message, name: message.authorName || state.users.find((user) => user.id === message.userId)?.name || 'Rovva player', synthetic: Boolean(state.users.find((user) => user.id === message.userId)?.isSynthetic) }));
+    },
+    createMatchChatMessage({ id, eventId, userId, authorName = null, body, kind = 'user', betId = null, createdAt }) {
+      const seq = state.matchChatMessages.reduce((max, message) => Math.max(max, message.seq), 0) + 1;
+      const message = { seq, id, eventId, userId, authorName, body, kind, betId, createdAt };
+      state.matchChatMessages.push(message);
+      // Keep the development file small: each match keeps its newest 500 messages.
+      const forEvent = state.matchChatMessages.filter((item) => item.eventId === eventId);
+      if (forEvent.length > 500) state.matchChatMessages = state.matchChatMessages.filter((item) => item.eventId !== eventId || item.seq > forEvent[forEvent.length - 500].seq - 1);
+      save();
+      return { ...message, name: authorName || state.users.find((user) => user.id === userId)?.name || 'Rovva player', synthetic: Boolean(state.users.find((user) => user.id === userId)?.isSynthetic) };
+    },
+    matchChatActiveCount(eventId, sinceIso) {
+      return new Set(state.matchChatMessages.filter((message) => message.eventId === eventId && message.createdAt >= sinceIso).map((message) => message.userId)).size;
     },
     squadPositions(squadId) {
       const squad = this.squad(squadId);

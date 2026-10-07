@@ -1,0 +1,55 @@
+// Match chat endpoints, kept out of index.js so the request handler only needs one hook.
+// GET  /api/events/:id/chat?after=<seq>&limit=<n>   public; only messages newer than `after` are returned
+// POST /api/events/:id/chat                          rate limited; optional betId must be the poster's own bet
+export const MATCH_CHAT_LIMITS = { maxLength: 240, pageSize: 30, maxPageSize: 50, perMinute: 12, minGapMs: 1200, activeWindowMs: 10 * 60 * 1000 };
+
+const failure = (statusCode, message) => ({ status: statusCode, body: { error: message } });
+
+export function cleanChatBody(value) {
+  // Strip control characters and collapse whitespace so one message cannot fake line breaks or hide text.
+  return String(value ?? '').replace(/[\u0000-\u001f\u007f​-‏‪-‮]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, MATCH_CHAT_LIMITS.maxLength);
+}
+
+export function createMatchChat({ store, idFactory, now, provider, authRequired = () => process.env.ROVVA_AUTH_MODE === 'required', clock = Date.now }) {
+  const recent = new Map(); // userId -> timestamps (ms) of recent posts
+
+  function allowed(userId, at) {
+    const stamps = (recent.get(userId) || []).filter((stamp) => at - stamp < 60_000);
+    if (stamps.length >= MATCH_CHAT_LIMITS.perMinute || (stamps.length && at - stamps.at(-1) < MATCH_CHAT_LIMITS.minGapMs)) { recent.set(userId, stamps); return false; }
+    stamps.push(at);
+    recent.set(userId, stamps);
+    return true;
+  }
+
+  return async function handleMatchChat({ req, url, parts, userId, isAuthenticated, readBody }) {
+    if (!(parts[0] === 'api' && parts[1] === 'events' && parts[2] && parts[3] === 'chat' && parts.length === 4)) return null;
+    const eventId = decodeURIComponent(parts[2]);
+
+    if (req.method === 'GET') {
+      const after = Math.max(0, Number.parseInt(url.searchParams.get('after') || '0', 10) || 0);
+      const limit = Math.min(MATCH_CHAT_LIMITS.maxPageSize, Math.max(1, Number.parseInt(url.searchParams.get('limit') || String(MATCH_CHAT_LIMITS.pageSize), 10) || MATCH_CHAT_LIMITS.pageSize));
+      const messages = await store.listMatchChat(eventId, { after, limit });
+      const since = new Date(Date.parse(now()) - MATCH_CHAT_LIMITS.activeWindowMs).toISOString();
+      return { status: 200, body: { messages, cursor: messages.length ? messages.at(-1).seq : after, chatting: await store.matchChatActiveCount(eventId, since) } };
+    }
+
+    if (req.method === 'POST') {
+      if (authRequired() && !isAuthenticated) return failure(401, 'Log in to join the chat.');
+      const body = await readBody(req);
+      const text = cleanChatBody(body.body);
+      if (!text) return failure(400, 'Message is required.');
+      if (!(await provider.getEvent(eventId))) return failure(404, 'Match not found.');
+      let betId = null;
+      if (body.betId) {
+        if (!(await store.bet(String(body.betId), userId))) return failure(404, 'Position not found.');
+        betId = String(body.betId);
+      }
+      if (!allowed(userId, clock())) return failure(429, 'You are sending messages too fast. Try again in a moment.');
+      // Only the unauthenticated demo user may supply a display name; signed-in users always use their account name.
+      const authorName = !isAuthenticated && body.displayName ? cleanChatBody(body.displayName).slice(0, 24) || null : null;
+      const message = await store.createMatchChatMessage({ id: idFactory('chat'), eventId, userId, authorName, body: text, kind: betId ? 'pick' : 'user', betId, createdAt: now() });
+      return { status: 201, body: { message } };
+    }
+    return null;
+  };
+}

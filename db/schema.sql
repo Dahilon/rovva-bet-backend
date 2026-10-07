@@ -8,6 +8,8 @@ CREATE TABLE users (
   auth_subject TEXT,
   email TEXT,
   phone TEXT,
+  is_synthetic BOOLEAN NOT NULL DEFAULT false,
+  persona JSONB,
   created_at TIMESTAMPTZ NOT NULL
 );
 
@@ -156,6 +158,20 @@ CREATE TABLE squad_posts (
   body TEXT NOT NULL,
   created_at TIMESTAMPTZ NOT NULL
 );
+
+CREATE TABLE match_chat_messages (
+  seq BIGSERIAL PRIMARY KEY,
+  id TEXT NOT NULL UNIQUE,
+  event_id TEXT NOT NULL,
+  user_id TEXT NOT NULL REFERENCES users(id),
+  author_name TEXT,
+  body TEXT NOT NULL CHECK (char_length(body) BETWEEN 1 AND 240),
+  kind TEXT NOT NULL DEFAULT 'user' CHECK (kind IN ('user', 'pick', 'system')),
+  bet_id TEXT REFERENCES bets(id),
+  created_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX match_chat_event_seq_idx ON match_chat_messages (event_id, seq DESC);
+CREATE INDEX match_chat_event_time_idx ON match_chat_messages (event_id, created_at DESC);
 
 CREATE TABLE audit_events (
   id TEXT PRIMARY KEY,

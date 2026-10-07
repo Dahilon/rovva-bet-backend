@@ -15,6 +15,7 @@ import { createTheOddsApiProvider } from '../src/providers/theOddsApiProvider.js
 import { createSimulatedSportsbookProvider } from '../src/providers/simulatedSportsbookProvider.js';
 import { createHistoricalReplay } from './historicalReplay.js';
 import { toDetailEvent, toListEvent } from './eventViews.js';
+import { createMatchChat } from './matchChat.js';
 
 export const REAL_MONEY_ENABLED = false;
 
@@ -104,6 +105,7 @@ export function createRovvaRequestHandler(options = {}) {
   if (REAL_MONEY_ENABLED !== false) throw new Error('Real-money functionality must remain disabled.');
   const idFactory = (prefix) => `${prefix}-${randomUUID()}`;
   const now = replay?.now || (() => new Date().toISOString());
+  const handleMatchChat = createMatchChat({ store, idFactory, now, provider });
   const route = async (req, res) => {
     if (req.method === 'OPTIONS') return json(res, 204, {});
       const url = new URL(req.url, 'http://127.0.0.1');
@@ -194,6 +196,8 @@ export function createRovvaRequestHandler(options = {}) {
         if (url.searchParams.get('format') === 'csv') return csv(res, points);
         return json(res, 200, { provider: parts[2], marketId, points, count: points.length, fetchedCount: fetched.length, fetchedAt: now(), source: source.name });
       }
+      const chatResponse = await handleMatchChat({ req, url, parts, userId, isAuthenticated: req.isAuthenticated, readBody });
+      if (chatResponse) return json(res, chatResponse.status, chatResponse.body);
       if (req.method === 'GET' && url.pathname === '/api/events') {
         const events = enrichEvents(await provider.getEvents());
         return json(res, 200, { provider: provider.name, events: url.searchParams.get('view') === 'list' ? events.map(toListEvent) : events });
