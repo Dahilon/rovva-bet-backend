@@ -4,6 +4,7 @@
 import { crowdFor, messagesPerMinute } from './importance.js';
 import { generatePopulation, mulberry32, weightedPick, pickOne } from './personas.js';
 import { EMOJI_TAILS, KNOWN_SLOTS, PHRASES, slotsOf } from './phrases.js';
+import { BET_WEIGHT, betsPerMinute, createBettor } from './betting.js';
 
 const SHORT_NAMES = {
   'manchester city': 'City', 'manchester united': 'United', 'tottenham hotspur': 'Spurs', 'brighton and hove albion': 'Brighton', 'nottingham forest': 'Forest',
@@ -25,14 +26,16 @@ function homePct(event) {
 const poisson = (rng, lambda) => { let k = 0; let p = 1; const limit = Math.exp(-lambda); do { k += 1; p *= rng(); } while (p > limit); return k - 1; };
 function hashUnit(text) { let h = 2166136261; for (const ch of text) { h ^= ch.charCodeAt(0); h = Math.imul(h, 16777619); } return ((h >>> 0) % 100000) / 100000; }
 
-export function createSimulation({ store, provider, handleMatchChat, now = () => new Date().toISOString(), clock = Date.now, population, config = {} }) {
-  const settings = { maxCrowd: 250, liveCap: 24, preCap: 6, users: 400, seed: 1, perTickCap: 6, repeatWindowMs: 90_000, burstMs: 75_000, ...config };
+export function createSimulation({ store, provider, handleMatchChat, invoke = null, now = () => new Date().toISOString(), clock = Date.now, population, config = {} }) {
+  const settings = { maxCrowd: 250, liveCap: 24, preCap: 6, betLiveCap: 6, betPreCap: 1.2, pickShare: 0.35, maxBetsPerUserPerEvent: 2, users: 400, seed: 1, perTickCap: 6, betsPerTickCap: 3, repeatWindowMs: 90_000, burstMs: 75_000, ...config };
   const rng = mulberry32(settings.seed);
   const people = population || generatePopulation({ count: settings.users, seed: settings.seed });
   const memory = new Map();
   const pools = new Map();
+  const bettor = invoke ? createBettor({ invoke, rng }) : null;
+  const chatStats = { messages: 0 };
 
-  const mem = (id) => { if (!memory.has(id)) memory.set(id, { init: false, status: null, score: null, minute: null, pct: null, pctAt: 0, burstUntil: 0, queue: [], recent: [], lastSpoke: new Map(), seenCards: 0 }); return memory.get(id); };
+  const mem = (id) => { if (!memory.has(id)) memory.set(id, { bets: new Map(), init: false, status: null, score: null, minute: null, pct: null, pctAt: 0, burstUntil: 0, queue: [], recent: [], lastSpoke: new Map(), seenCards: 0 }); return memory.get(id); };
 
   function poolFor(event, present) {
     const cached = pools.get(event.id);
@@ -67,8 +70,8 @@ export function createSimulation({ store, provider, handleMatchChat, now = () =>
   }
 
   // Prefers lines nobody has said recently; when a personality runs out it widens gradually, but never repeats the last few.
-  function chooseLine(situation, speaker, context, state) {
-    const lines = (PHRASES[situation] || []).filter(([text, , personas]) => (!personas || personas.includes(speaker.persona.archetype)) && slotsOf(text).every((slot) => KNOWN_SLOTS.has(slot) && context[slot] !== undefined));
+  function chooseLine(situation, speaker, context, state, { englishOnly = false } = {}) {
+    const lines = (PHRASES[situation] || []).filter(([text, language, personas]) => (!englishOnly || language === 'en') && (!personas || personas.includes(speaker.persona.archetype)) && slotsOf(text).every((slot) => KNOWN_SLOTS.has(slot) && context[slot] !== undefined));
     const notIn = (recent) => lines.filter(([text]) => !recent.includes(fill(text, context)));
     const pool = [notIn(state.recent), notIn(state.recent.slice(-12)), notIn(state.recent.slice(-3))].find((candidates) => candidates.length);
     if (!pool) return null;
@@ -76,7 +79,7 @@ export function createSimulation({ store, provider, handleMatchChat, now = () =>
     const language = weightedPick(rng, languages.map((key) => [key, speaker.persona.lang[key] ?? 0.05]));
     const [text] = pickOne(rng, pool.filter(([, lang]) => lang === language));
     const base = fill(text, context);
-    const tail = rng() < 0.22 && base.length < 200 ? pickOne(rng, EMOJI_TAILS[language]) : '';
+    const tail = rng() < 0.22 && base.length < 200 && !/\p{Extended_Pictographic}\s*$/u.test(base) ? pickOne(rng, EMOJI_TAILS[language]) : '';
     return { body: `${base}${tail}`, base };
   }
   function fill(text, context) {
@@ -84,13 +87,14 @@ export function createSimulation({ store, provider, handleMatchChat, now = () =>
     return text.replace(/\{(\w+)\}/g, (_, slot) => (slot === 'odds' ? odds : context[slot]) ?? '');
   }
 
-  async function post(event, state, speaker, { body, base }, situation) {
+  async function post(event, state, speaker, { body, base }, situation, betId = null) {
     await store.ensureSyntheticUser?.({ id: speaker.id, name: speaker.name, persona: speaker.persona });
     const eventKey = encodeURIComponent(event.id);
-    const result = await handleMatchChat({ req: { method: 'POST' }, url: new URL(`http://sim/api/events/${eventKey}/chat`), parts: ['api', 'events', eventKey, 'chat'], userId: speaker.id, isAuthenticated: true, readBody: async () => ({ body }) });
+    const result = await handleMatchChat({ req: { method: 'POST' }, url: new URL(`http://sim/api/events/${eventKey}/chat`), parts: ['api', 'events', eventKey, 'chat'], userId: speaker.id, isAuthenticated: true, readBody: async () => ({ body, betId }) });
     if (result?.status !== 201) return null;
     state.recent = [...state.recent.slice(-59), base];
     state.lastSpoke.set(speaker.id, clock());
+    chatStats.messages += 1;
     return { eventId: event.id, userId: speaker.id, name: speaker.name, body, situation };
   }
 
@@ -179,15 +183,37 @@ export function createSimulation({ store, provider, handleMatchChat, now = () =>
       const message = await post(event, state, speaker, line, situation);
       if (message) { posted.push(message); budget.left -= 1; }
     }
+    // 3. Fake-money bets through the real routes; some are announced in chat as picks linked to the real bet.
+    if (bettor && event.marketAvailable !== false && ['scheduled', 'live'].includes(event.status)) {
+      const betLambda = (betsPerMinute(crowd, event.status, { liveCap: settings.betLiveCap, preCap: settings.betPreCap }) / 60) * dtSeconds * burst;
+      for (let i = 0, n = betLambda > 0 ? Math.min(poisson(rng, betLambda), 2) : 0; i < n && budget.bets > 0; i += 1) {
+        const bettors = pool.filter((person) => (state.bets.get(person.id) || 0) < settings.maxBetsPerUserPerEvent);
+        if (!bettors.length) break;
+        const person = weightedPick(rng, bettors.map((candidate) => [candidate, candidate.persona.rate * (BET_WEIGHT[candidate.persona.archetype] ?? 1)]));
+        budget.bets -= 1;
+        await store.ensureSyntheticUser?.({ id: person.id, name: person.name, persona: person.persona }); // replay runs use a fresh store each time
+        const bet = await bettor.place(event, person);
+        if (!bet) continue;
+        state.bets.set(person.id, (state.bets.get(person.id) || 0) + 1);
+        if (rng() < settings.pickShare && budget.left > 0 && clock() - (state.lastSpoke.get(person.id) || 0) > settings.repeatWindowMs) {
+          const draw = bet.outcome === 'draw';
+          const context = contextFor(event, person, { side: draw ? undefined : bet.outcome, values: { stake: String(bet.stake), odds: bet.odds.toFixed(2), ...(draw ? { team: 'the draw' } : {}) } });
+          const line = chooseLine('bet_post', person, context, state, { englishOnly: draw });
+          const message = line && await post(event, state, person, line, 'bet_post', bet.betId);
+          if (message) { posted.push(message); budget.left -= 1; }
+        }
+      }
+    }
     return posted;
   }
 
   return {
     people, settings,
+    stats: () => ({ messages: chatStats.messages, bets: bettor ? { ...bettor.stats, reasons: { ...bettor.stats.reasons } } : null }),
     async seed() { for (const person of people) await store.ensureSyntheticUser?.({ id: person.id, name: person.name, persona: person.persona }); return people.length; },
     async tick(dtSeconds = 2) {
       const events = await provider.getEvents();
-      const budget = { left: settings.perTickCap };
+      const budget = { left: settings.perTickCap, bets: settings.betsPerTickCap };
       const posted = [];
       for (const event of events) { if (budget.left <= 0) break; posted.push(...await tickEvent(event, dtSeconds, budget)); }
       return posted;

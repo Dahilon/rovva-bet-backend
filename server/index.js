@@ -17,6 +17,7 @@ import { createHistoricalReplay } from './historicalReplay.js';
 import { toDetailEvent, toListEvent } from './eventViews.js';
 import { createMatchChat } from './matchChat.js';
 import { startSimulation } from './sim/start.js';
+import { simulatedUserFrom } from './sim/trust.js';
 
 export const REAL_MONEY_ENABLED = false;
 
@@ -136,10 +137,11 @@ export function createRovvaRequestHandler(options = {}) {
       const suppliedToken = Boolean(req.headers.authorization);
       const authUser = await authenticate(req);
       if (authUser) await store.upsertUser({ id: authUser.id, name: authUser.user_metadata?.full_name || authUser.user_metadata?.name || authUser.email || 'Rovva player', email: authUser.email, phone: authUser.phone, authProvider: authUser.app_metadata?.provider || 'oauth', authSubject: authUser.id });
-      if (protectedRoute && (process.env.ROVVA_AUTH_MODE === 'required' || suppliedToken)) requireAuthenticatedUser(authUser);
+      const simulatedUser = simulatedUserFrom(req); // only set by the in-process simulation, never from the network
+      if (protectedRoute && !simulatedUser && (process.env.ROVVA_AUTH_MODE === 'required' || suppliedToken)) requireAuthenticatedUser(authUser);
       req.user = authUser || null;
-      req.userId = authUser?.id || 'demo-user';
-      req.isAuthenticated = Boolean(authUser);
+      req.userId = authUser?.id || simulatedUser || 'demo-user';
+      req.isAuthenticated = Boolean(authUser) || Boolean(simulatedUser);
       const userId = req.userId;
       if (req.method === 'GET' && url.pathname === '/api/auth/me') {
         const user = requireAuthenticatedUser(authUser);
@@ -373,9 +375,9 @@ export function createRovvaRequestHandler(options = {}) {
   // through an in-flight bet and simultaneous settlement reads cannot double pay.
   let pending = Promise.resolve();
   // Only public market data is revalidated via ETag; account data is never marked cacheable.
-  const withEncoding = (handle) => (req, res) => { res.acceptEncoding = req.headers?.['accept-encoding']; res.cacheable = req.method === 'GET' && String(req.url || '').startsWith('/api/events'); res.ifNoneMatch = req.headers?.['if-none-match']; return handle(req, res); };
+  const withEncoding = (handle) => (req, res) => { res.acceptEncoding = req.headers?.['accept-encoding']; res.cacheable = req.method === 'GET' && /^\/api\/(events|chat\/previews)/.test(String(req.url || '')); res.ifNoneMatch = req.headers?.['if-none-match']; return handle(req, res); };
   const handler = withEncoding(replay ? (req, res) => { const work = pending.then(() => route(req, res)); pending = work.catch(() => {}); return work; } : route);
-  handler.context = { store, provider, handleMatchChat, now, idFactory }; // used by the optional chat simulation
+  handler.context = { store, provider, handleMatchChat, now, idFactory, handler }; // used by the optional chat simulation
   return handler;
 }
 

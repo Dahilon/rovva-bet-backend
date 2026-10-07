@@ -5,6 +5,9 @@ import assert from 'node:assert/strict';
 import pg from 'pg';
 import { migratePostgres } from '../server/database.js';
 import { createPostgresStore } from '../server/postgresStore.js';
+import { createRovvaRequestHandler } from '../server/index.js';
+import { createSimulation } from '../server/sim/engine.js';
+import { createInvoker } from '../server/sim/invoke.js';
 
 const url = process.env.ROVVA_TEST_DATABASE_URL;
 test('PostgreSQL match chat store: ordering, cursor, names, synthetic flag, active count', { skip: !url && 'set ROVVA_TEST_DATABASE_URL to run' }, async () => {
@@ -54,4 +57,34 @@ test('PostgreSQL simulated users: created once with a funded wallet, flagged, an
     assert.equal((await pool.query('SELECT 1 FROM users WHERE id = $1', [`real-${stamp}`])).rowCount, 1);
     assert.deepEqual((await store.listMatchChat(event, { limit: 10 })).map((message) => message.body), ['real hello']);
   } finally { await pool.end(); }
+});
+
+test('PostgreSQL end to end: simulated bets reconcile in the database and purge cleanly', { skip: !url && 'set ROVVA_TEST_DATABASE_URL to run' }, async () => {
+  await migratePostgres({ connectionString: url });
+  const previous = process.env.ROVVA_SIMULATION;
+  process.env.ROVVA_SIMULATION = '1';
+  const pool = new pg.Pool({ connectionString: url, max: 2 });
+  try {
+    const store = createPostgresStore({ connectionString: url });
+    const handler = createRovvaRequestHandler({ store });
+    let wall = 9_000_000;
+    const sim = createSimulation({ ...handler.context, invoke: createInvoker(handler), clock: () => wall, config: { seed: 21, users: 60, betLiveCap: 30, betPreCap: 12, betsPerTickCap: 3 } });
+    await sim.seed();
+    for (let t = 0; t < 240; t += 2) { wall += 2000; await sim.tick(2); }
+    const { bets } = sim.stats();
+    assert.ok(bets.placed >= 10, `only ${bets.placed} bets placed`);
+    assert.equal(bets.failed, 0, JSON.stringify(bets.reasons));
+    const total = (await pool.query(`SELECT count(*)::int AS n, coalesce(sum(b.stake_minor),0)::bigint AS staked FROM bets b JOIN users u ON u.id = b.user_id WHERE u.is_synthetic`)).rows[0];
+    assert.equal(total.n, bets.placed);
+    assert.equal(Number(total.staked), bets.staked * 100);
+    const unreconciled = (await pool.query(`SELECT count(*)::int AS n FROM wallets w JOIN users u ON u.id = w.user_id WHERE u.is_synthetic AND w.opening_balance_minor + coalesce((SELECT sum(amount_minor) FROM ledger_entries l WHERE l.wallet_id = w.id), 0) <> w.balance_minor`)).rows[0].n;
+    assert.equal(unreconciled, 0, 'every simulated wallet reconciles with its ledger');
+    const removed = await store.purgeSyntheticUsers();
+    assert.equal(removed.bets, bets.placed);
+    assert.equal((await pool.query('SELECT count(*)::int AS n FROM users WHERE is_synthetic')).rows[0].n, 0);
+    assert.equal((await pool.query(`SELECT count(*)::int AS n FROM bets WHERE user_id LIKE 'sim-%'`)).rows[0].n, 0);
+  } finally {
+    if (previous === undefined) delete process.env.ROVVA_SIMULATION; else process.env.ROVVA_SIMULATION = previous;
+    await pool.end();
+  }
 });

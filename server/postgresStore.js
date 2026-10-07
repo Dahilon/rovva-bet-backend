@@ -241,35 +241,21 @@ export function createPostgresStore({ connectionString = process.env.DATABASE_UR
       await query(`INSERT INTO wallets (id, user_id, currency, balance_minor, opening_balance_minor) VALUES ($1,$2,'ETB',100000,100000) ON CONFLICT DO NOTHING`, [`wallet-${id}`, id]);
     },
     async purgeSyntheticUsers() {
+      // Simulated users are fake by definition, so everything they own (bets, ledger, settlements, chat) goes with them.
       const client = await db.connect();
       try {
         await client.query('BEGIN');
-        const messages = (await client.query('DELETE FROM match_chat_messages WHERE user_id IN (SELECT id FROM users WHERE is_synthetic)')).rowCount;
-        const keep = (await client.query(`SELECT count(*)::int AS count FROM users u WHERE is_synthetic AND EXISTS (SELECT 1 FROM bets b WHERE b.user_id = u.id)`)).rows[0].count;
-        await client.query(`DELETE FROM wallets WHERE user_id IN (SELECT id FROM users u WHERE is_synthetic AND NOT EXISTS (SELECT 1 FROM bets b WHERE b.user_id = u.id))`);
-        const users = (await client.query(`DELETE FROM users u WHERE is_synthetic AND NOT EXISTS (SELECT 1 FROM bets b WHERE b.user_id = u.id)`)).rowCount;
+        const synthetic = `SELECT id FROM users WHERE is_synthetic`;
+        const messages = (await client.query(`DELETE FROM match_chat_messages WHERE user_id IN (${synthetic})`)).rowCount;
+        await client.query(`DELETE FROM squad_posts WHERE user_id IN (${synthetic})`);
+        await client.query(`DELETE FROM settlements WHERE bet_id IN (SELECT id FROM bets WHERE user_id IN (${synthetic}))`);
+        await client.query(`DELETE FROM ledger_entries WHERE wallet_id IN (SELECT id FROM wallets WHERE user_id IN (${synthetic}))`);
+        const bets = (await client.query(`DELETE FROM bets WHERE user_id IN (${synthetic})`)).rowCount;
+        await client.query(`DELETE FROM wallets WHERE user_id IN (${synthetic})`);
+        const users = (await client.query('DELETE FROM users WHERE is_synthetic')).rowCount;
         await client.query('COMMIT');
-        return { users, messages, kept: keep };
+        return { users, messages, bets };
       } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
-    },
-    async listMatchChat(eventId, { after = 0, limit = 30 } = {}) {
-      const columns = `m.seq::int AS seq, m.id, m.event_id AS "eventId", m.user_id AS "userId", COALESCE(m.author_name, u.name) AS name, m.body, m.kind, m.bet_id AS "betId", m.created_at AS "createdAt", u.is_synthetic AS synthetic`;
-      const result = after > 0
-        ? await query(`SELECT ${columns} FROM match_chat_messages m JOIN users u ON u.id = m.user_id WHERE m.event_id = $1 AND m.seq > $2 ORDER BY m.seq ASC LIMIT $3`, [eventId, after, limit])
-        : await query(`SELECT * FROM (SELECT ${columns} FROM match_chat_messages m JOIN users u ON u.id = m.user_id WHERE m.event_id = $1 ORDER BY m.seq DESC LIMIT $2) latest ORDER BY seq ASC`, [eventId, limit]);
-      return result.rows.map((row) => ({ ...row, createdAt: new Date(row.createdAt).toISOString() }));
-    },
-    async createMatchChatMessage({ id, eventId, userId, authorName = null, body, kind = 'user', betId = null, createdAt }) {
-      const result = await query(`WITH inserted AS (
-          INSERT INTO match_chat_messages (id, event_id, user_id, author_name, body, kind, bet_id, created_at)
-          VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *)
-        SELECT i.seq::int AS seq, i.id, i.event_id AS "eventId", i.user_id AS "userId", COALESCE(i.author_name, u.name) AS name, i.body, i.kind, i.bet_id AS "betId", i.created_at AS "createdAt", u.is_synthetic AS synthetic
-        FROM inserted i JOIN users u ON u.id = i.user_id`, [id, eventId, userId, authorName, body, kind, betId, createdAt]);
-      return { ...result.rows[0], createdAt: new Date(result.rows[0].createdAt).toISOString() };
-    },
-    async matchChatActiveCount(eventId, sinceIso) {
-      const result = await query('SELECT COUNT(DISTINCT user_id)::int AS count FROM match_chat_messages WHERE event_id = $1 AND created_at >= $2', [eventId, sinceIso]);
-      return result.rows[0].count;
     },
     async listSquadPosts(squadId) {
       const result = await query(`SELECT p.id, p.squad_id AS "squadId", p.user_id AS "userId", u.name, p.bet_id AS "betId", p.body, p.created_at AS "createdAt"

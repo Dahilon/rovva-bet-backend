@@ -211,6 +211,16 @@ export const PHRASES = {
     ['no way', 'en', ['degen', 'banter', 'newbie']],
     ['betam lik neh', 'latin', ['arada_fan', 'banter']],
   ],
+  bet_post: [
+    ['Just put ETB {stake} on {team} at {odds}x', 'en'],
+    ['ETB {stake} on {team} ({odds}x). Let us go 🤞', 'en', ['degen', 'banter', 'arada_fan']],
+    ['In for {stake} birr on {team}', 'en'],
+    ['{team} {odds}x, ETB {stake} down', 'en', ['sharp', 'analyst']],
+    ['Sized small: ETB {stake} on {team}', 'en', ['sharp', 'analyst', 'newbie']],
+    ['ETB {stake} on {team}, wish me luck', 'en', ['newbie', 'lurker', 'banter']],
+    ['{stake} ብር {team} ላይ ተወራረድኩ', 'geez', ['arada_fan', 'degen', 'banter']],
+    ['Ene {team} lay negn: {stake} birr, {odds}x', 'latin', ['arada_fan', 'degen', 'banter']],
+  ],
   tip: [
     ['Arada tip: do not chase losses', 'en', ['arada_fan', 'sharp', 'analyst']],
     ['Arada tip: smaller stakes, longer game', 'en', ['arada_fan', 'sharp', 'analyst']],
@@ -222,7 +232,7 @@ export const PHRASES = {
 export const SITUATIONS = Object.keys(PHRASES);
 export const SLOT_PATTERN = /\{(\w+)\}/g;
 export const slotsOf = (text) => [...text.matchAll(SLOT_PATTERN)].map((match) => match[1]);
-export const KNOWN_SLOTS = new Set(['home', 'away', 'team', 'other', 'score', 'minute', 'player', 'pct', 'from', 'to', 'odds', 'dog', 'fav']);
+export const KNOWN_SLOTS = new Set(['home', 'away', 'team', 'other', 'score', 'minute', 'player', 'pct', 'from', 'to', 'odds', 'dog', 'fav', 'stake']);
 
 // Light variation so repeated lines do not look copy-pasted. Applied after a line is chosen.
 export const EMOJI_TAILS = {

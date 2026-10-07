@@ -209,15 +209,20 @@ export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE 
       return user;
     },
     purgeSyntheticUsers() {
+      // Simulated users are fake by definition, so everything they own (bets, ledger, settlements, chat) goes with them.
       const synthetic = new Set(state.users.filter((user) => user.isSynthetic).map((user) => user.id));
-      const withBets = new Set(state.bets.filter((bet) => synthetic.has(bet.userId)).map((bet) => bet.userId));
       const messages = state.matchChatMessages.filter((message) => synthetic.has(message.userId)).length;
+      const betIds = new Set(state.bets.filter((bet) => synthetic.has(bet.userId)).map((bet) => bet.id));
+      const walletIds = new Set(state.wallets.filter((wallet) => synthetic.has(wallet.userId)).map((wallet) => wallet.id));
       state.matchChatMessages = state.matchChatMessages.filter((message) => !synthetic.has(message.userId));
-      const removable = new Set([...synthetic].filter((id) => !withBets.has(id)));
-      state.users = state.users.filter((user) => !removable.has(user.id));
-      state.wallets = state.wallets.filter((wallet) => !removable.has(wallet.userId));
+      state.squadPosts = state.squadPosts.filter((post) => !synthetic.has(post.userId));
+      state.bets = state.bets.filter((bet) => !betIds.has(bet.id));
+      state.settlements = state.settlements.filter((settlement) => !betIds.has(settlement.betId));
+      state.ledger = state.ledger.filter((entry) => !betIds.has(entry.betId) && !walletIds.has(entry.walletId));
+      state.users = state.users.filter((user) => !synthetic.has(user.id));
+      state.wallets = state.wallets.filter((wallet) => !synthetic.has(wallet.userId));
       save();
-      return { users: removable.size, messages, kept: withBets.size };
+      return { users: synthetic.size, messages, bets: betIds.size };
     },
     squadPositions(squadId) {
       const squad = this.squad(squadId);

@@ -14,7 +14,7 @@ function setup({ authRequired = false } = {}) {
     const url = new URL(`http://x/api/events/${eventId}/chat${query}`);
     return handler({ req: { method }, url, parts: url.pathname.split('/').filter(Boolean), userId, isAuthenticated, readBody: async () => body || {} });
   };
-  return { store, call, advance: (ms) => { tick += ms; } };
+  return { store, call, handler, advance: (ms) => { tick += ms; } };
 }
 
 test('messages are cleaned: control characters, whitespace and length', () => {
@@ -87,4 +87,24 @@ test('the HTTP handler serves chat before the generic event routes', async () =>
   assert.equal(fetched.status, 200);
   assert.equal(fetched.body.messages[0].body, 'Selam from the test');
   assert.equal(fetched.body.chatting, 1);
+});
+
+test('previews return the latest messages for several matches in one request, capped', async () => {
+  const { call, advance, handler: previewHandler } = setup();
+  await call('POST', 'match-1', { body: { body: 'first' } });
+  advance(2000);
+  await call('POST', 'match-1', { body: { body: 'second' } });
+  const preview = (query) => {
+    const url = new URL(`http://x/api/chat/previews${query}`);
+    return handlerFor(url);
+  };
+  function handlerFor(url) { return previewHandler({ req: { method: 'GET' }, url, parts: url.pathname.split('/').filter(Boolean), userId: 'demo-user', isAuthenticated: false, readBody: async () => ({}) }); }
+  const response = await preview('?eventIds=match-1,quiet-match&limit=1');
+  assert.equal(response.status, 200);
+  assert.deepEqual(response.body.previews['match-1'].messages.map((message) => message.body), ['second']);
+  assert.equal(response.body.previews['match-1'].chatting, 1);
+  assert.deepEqual(response.body.previews['quiet-match'], { messages: [], chatting: 0 });
+  const many = (await preview(`?eventIds=${Array.from({ length: 30 }, (_, index) => `m${index}`).join(',')}`)).body.previews;
+  assert.equal(Object.keys(many).length, MATCH_CHAT_LIMITS.maxPreviewEvents);
+  assert.deepEqual((await preview('')).body.previews, {});
 });

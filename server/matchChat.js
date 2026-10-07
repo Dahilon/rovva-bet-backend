@@ -1,7 +1,7 @@
 // Match chat endpoints, kept out of index.js so the request handler only needs one hook.
 // GET  /api/events/:id/chat?after=<seq>&limit=<n>   public; only messages newer than `after` are returned
 // POST /api/events/:id/chat                          rate limited; optional betId must be the poster's own bet
-export const MATCH_CHAT_LIMITS = { maxLength: 240, pageSize: 30, maxPageSize: 50, perMinute: 12, minGapMs: 1200, activeWindowMs: 10 * 60 * 1000 };
+export const MATCH_CHAT_LIMITS = { maxLength: 240, pageSize: 30, maxPageSize: 50, perMinute: 12, minGapMs: 1200, activeWindowMs: 10 * 60 * 1000, maxPreviewEvents: 8, maxPreviewMessages: 20 };
 
 const failure = (statusCode, message) => ({ status: statusCode, body: { error: message } });
 
@@ -21,7 +21,18 @@ export function createMatchChat({ store, idFactory, now, provider, authRequired 
     return true;
   }
 
+  const activeSince = () => new Date(Date.parse(now()) - activeWindowMs).toISOString();
+
   return async function handleMatchChat({ req, url, parts, userId, isAuthenticated, readBody }) {
+    // GET /api/chat/previews?eventIds=a,b,c&limit=12 -> the latest messages for several matches in one request (home featured card)
+    if (parts[0] === 'api' && parts[1] === 'chat' && parts[2] === 'previews' && parts.length === 3 && req.method === 'GET') {
+      const ids = [...new Set((url.searchParams.get('eventIds') || '').split(',').map((id) => id.trim()).filter(Boolean))].slice(0, MATCH_CHAT_LIMITS.maxPreviewEvents);
+      const limit = Math.min(MATCH_CHAT_LIMITS.maxPreviewMessages, Math.max(1, Number.parseInt(url.searchParams.get('limit') || '12', 10) || 12));
+      const since = activeSince();
+      const previews = {};
+      for (const id of ids) previews[id] = { messages: await store.listMatchChat(id, { after: 0, limit }), chatting: await store.matchChatActiveCount(id, since) };
+      return { status: 200, body: { previews } };
+    }
     if (!(parts[0] === 'api' && parts[1] === 'events' && parts[2] && parts[3] === 'chat' && parts.length === 4)) return null;
     const eventId = decodeURIComponent(parts[2]);
 
@@ -29,8 +40,7 @@ export function createMatchChat({ store, idFactory, now, provider, authRequired 
       const after = Math.max(0, Number.parseInt(url.searchParams.get('after') || '0', 10) || 0);
       const limit = Math.min(MATCH_CHAT_LIMITS.maxPageSize, Math.max(1, Number.parseInt(url.searchParams.get('limit') || String(MATCH_CHAT_LIMITS.pageSize), 10) || MATCH_CHAT_LIMITS.pageSize));
       const messages = await store.listMatchChat(eventId, { after, limit });
-      const since = new Date(Date.parse(now()) - activeWindowMs).toISOString();
-      return { status: 200, body: { messages, cursor: messages.length ? messages.at(-1).seq : after, chatting: await store.matchChatActiveCount(eventId, since) } };
+      return { status: 200, body: { messages, cursor: messages.length ? messages.at(-1).seq : after, chatting: await store.matchChatActiveCount(eventId, activeSince()) } };
     }
 
     if (req.method === 'POST') {
