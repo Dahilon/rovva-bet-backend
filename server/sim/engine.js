@@ -58,9 +58,16 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
 
   const mem = (id) => { if (!memory.has(id)) memory.set(id, { realCursor: null, repliedAt: new Map(), bets: new Map(), room: null, burstUntil: 0, queue: [], outbox: [], recent: [], lastSpoke: new Map() }); return memory.get(id); };
 
+  // Slow overlapping waves (about 11, 4 and 1.5 minutes) give a believable rise and fall of about +-14 %.
+  function driftFor(eventId, nowMs) {
+    const minutes = nowMs / 60_000;
+    const phase = (salt) => hashUnit(`${eventId}|drift${salt}`) * Math.PI * 2;
+    return 1 + 0.08 * Math.sin(minutes / 11 * Math.PI * 2 + phase(1)) + 0.04 * Math.sin(minutes / 4 * Math.PI * 2 + phase(2)) + 0.02 * Math.sin(minutes / 1.5 * Math.PI * 2 + phase(3));
+  }
+
   function poolFor(event, present) {
     const cached = pools.get(event.id);
-    if (cached && Math.abs(cached.present - present) <= Math.max(2, present * 0.1) && clock() - cached.at < 60_000) return cached.people;
+    if (cached && cached.present === present && clock() - cached.at < 60_000) return cached.people;
     const ranked = people.map((person) => ({ person, key: (supports(person.persona.team, event.home) || supports(person.persona.team, event.away) ? 0 : 1) + hashUnit(`${event.id}|${person.id}`) }));
     const chosen = ranked.sort((a, b) => a.key - b.key).slice(0, present).map((entry) => entry.person);
     pools.set(event.id, { present, people: chosen, at: clock() });
@@ -259,6 +266,8 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
     const state = mem(event.id);
     eventIndex.set(event.id, event);
     const crowd = crowdFor(event, nowMs, settings);
+    // People come and go: the head-count drifts slowly around its base (a few percent per minute, never a jump), differently for every match.
+    if (crowd.present > 3) crowd.present = Math.max(2, Math.round(crowd.present * driftFor(event.id, nowMs)));
     const matchEvents = feed.observe(event, clock());
     if (crowd.present <= 0 && !state.queue.length && !matchEvents.length) { state.room = null; return []; }
     if (crowd.present > 0) await watchReal(event, state);
