@@ -16,6 +16,7 @@ import { createSimulatedSportsbookProvider } from '../src/providers/simulatedSpo
 import { createHistoricalReplay } from './historicalReplay.js';
 import { toDetailEvent, toListEvent } from './eventViews.js';
 import { createMatchChat } from './matchChat.js';
+import { startSimulation } from './sim/start.js';
 
 export const REAL_MONEY_ENABLED = false;
 
@@ -105,7 +106,8 @@ export function createRovvaRequestHandler(options = {}) {
   if (REAL_MONEY_ENABLED !== false) throw new Error('Real-money functionality must remain disabled.');
   const idFactory = (prefix) => `${prefix}-${randomUUID()}`;
   const now = replay?.now || (() => new Date().toISOString());
-  const handleMatchChat = createMatchChat({ store, idFactory, now, provider });
+  // Replay runs on a clock that moves 60x faster than real time, so "recently active" must stretch with it.
+  const handleMatchChat = createMatchChat({ store, idFactory, now, provider, activeWindowMs: replay ? 60 * 10 * 60_000 : undefined });
   const route = async (req, res) => {
     if (req.method === 'OPTIONS') return json(res, 204, {});
       const url = new URL(req.url, 'http://127.0.0.1');
@@ -372,11 +374,19 @@ export function createRovvaRequestHandler(options = {}) {
   let pending = Promise.resolve();
   // Only public market data is revalidated via ETag; account data is never marked cacheable.
   const withEncoding = (handle) => (req, res) => { res.acceptEncoding = req.headers?.['accept-encoding']; res.cacheable = req.method === 'GET' && String(req.url || '').startsWith('/api/events'); res.ifNoneMatch = req.headers?.['if-none-match']; return handle(req, res); };
-  return withEncoding(replay ? (req, res) => { const work = pending.then(() => route(req, res)); pending = work.catch(() => {}); return work; } : route);
+  const handler = withEncoding(replay ? (req, res) => { const work = pending.then(() => route(req, res)); pending = work.catch(() => {}); return work; } : route);
+  handler.context = { store, provider, handleMatchChat, now, idFactory }; // used by the optional chat simulation
+  return handler;
 }
 
 export function createRovvaServer(options = {}) {
-  return http.createServer(createRovvaRequestHandler(options));
+  const handler = createRovvaRequestHandler(options);
+  const server = http.createServer(handler);
+  if (process.env.ROVVA_SIMULATION === '1') {
+    const simulation = startSimulation(handler.context);
+    server.on('close', () => simulation.stop());
+  }
+  return server;
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {

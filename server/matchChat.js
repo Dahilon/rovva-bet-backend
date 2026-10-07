@@ -10,7 +10,7 @@ export function cleanChatBody(value) {
   return String(value ?? '').replace(/[\u0000-\u001f\u007f​-‏‪-‮]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, MATCH_CHAT_LIMITS.maxLength);
 }
 
-export function createMatchChat({ store, idFactory, now, provider, authRequired = () => process.env.ROVVA_AUTH_MODE === 'required', clock = Date.now }) {
+export function createMatchChat({ store, idFactory, now, provider, authRequired = () => process.env.ROVVA_AUTH_MODE === 'required', clock = Date.now, activeWindowMs = MATCH_CHAT_LIMITS.activeWindowMs }) {
   const recent = new Map(); // userId -> timestamps (ms) of recent posts
 
   function allowed(userId, at) {
@@ -29,7 +29,7 @@ export function createMatchChat({ store, idFactory, now, provider, authRequired 
       const after = Math.max(0, Number.parseInt(url.searchParams.get('after') || '0', 10) || 0);
       const limit = Math.min(MATCH_CHAT_LIMITS.maxPageSize, Math.max(1, Number.parseInt(url.searchParams.get('limit') || String(MATCH_CHAT_LIMITS.pageSize), 10) || MATCH_CHAT_LIMITS.pageSize));
       const messages = await store.listMatchChat(eventId, { after, limit });
-      const since = new Date(Date.parse(now()) - MATCH_CHAT_LIMITS.activeWindowMs).toISOString();
+      const since = new Date(Date.parse(now()) - activeWindowMs).toISOString();
       return { status: 200, body: { messages, cursor: messages.length ? messages.at(-1).seq : after, chatting: await store.matchChatActiveCount(eventId, since) } };
     }
 

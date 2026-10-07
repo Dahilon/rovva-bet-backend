@@ -29,3 +29,29 @@ test('PostgreSQL match chat store: ordering, cursor, names, synthetic flag, acti
   assert.equal(await store.matchChatActiveCount(event, at(-60_000)), 3);
   assert.equal(await store.matchChatActiveCount(event, at(60_000)), 0);
 });
+
+test('PostgreSQL simulated users: created once with a funded wallet, flagged, and purged without touching real users', { skip: !url && 'set ROVVA_TEST_DATABASE_URL to run' }, async () => {
+  await migratePostgres({ connectionString: url });
+  const store = createPostgresStore({ connectionString: url });
+  const pool = new pg.Pool({ connectionString: url, max: 1 });
+  const stamp = Date.now();
+  const event = `sim-test-${stamp}`;
+  try {
+    await store.ensureSyntheticUser({ id: `sim-a-${stamp}`, name: `sim_a_${stamp}`, persona: { archetype: 'arada_fan' } });
+    await store.ensureSyntheticUser({ id: `sim-a-${stamp}`, name: `sim_a_${stamp}`, persona: { archetype: 'arada_fan' } });
+    const users = (await pool.query('SELECT is_synthetic, persona FROM users WHERE id = $1', [`sim-a-${stamp}`])).rows;
+    assert.equal(users.length, 1);
+    assert.equal(users[0].is_synthetic, true);
+    assert.equal(users[0].persona.archetype, 'arada_fan');
+    assert.equal((await pool.query('SELECT balance_minor FROM wallets WHERE user_id = $1', [`sim-a-${stamp}`])).rows[0].balance_minor, '100000');
+    // The wallet index from migration 008 makes the existing upsertUser work on a fresh database.
+    await store.upsertUser({ id: `real-${stamp}`, name: 'Real Person', email: null, phone: null, authProvider: 'test', authSubject: `s-${stamp}` });
+    await store.createMatchChatMessage({ id: `s-${stamp}`, eventId: event, userId: `sim-a-${stamp}`, body: 'simulated hello', createdAt: new Date().toISOString() });
+    await store.createMatchChatMessage({ id: `r-${stamp}`, eventId: event, userId: `real-${stamp}`, body: 'real hello', createdAt: new Date().toISOString() });
+    const removed = await store.purgeSyntheticUsers();
+    assert.ok(removed.users >= 1 && removed.messages >= 1);
+    assert.equal((await pool.query('SELECT 1 FROM users WHERE id = $1', [`sim-a-${stamp}`])).rowCount, 0);
+    assert.equal((await pool.query('SELECT 1 FROM users WHERE id = $1', [`real-${stamp}`])).rowCount, 1);
+    assert.deepEqual((await store.listMatchChat(event, { limit: 10 })).map((message) => message.body), ['real hello']);
+  } finally { await pool.end(); }
+});

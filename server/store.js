@@ -198,6 +198,27 @@ export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE 
     matchChatActiveCount(eventId, sinceIso) {
       return new Set(state.matchChatMessages.filter((message) => message.eventId === eventId && message.createdAt >= sinceIso).map((message) => message.userId)).size;
     },
+    // Simulated users for demos and load tests. Real wallets and bets treat them like any other user.
+    ensureSyntheticUser({ id, name, persona = null }) {
+      let user = state.users.find((item) => item.id === id);
+      if (!user) {
+        user = { id, name, createdAt: new Date().toISOString(), isSynthetic: true, persona };
+        state.users.push(user);
+        state.wallets.push({ id: `wallet-${id}`, userId: id, currency: 'ETB', balanceMinor: 100000, openingBalanceMinor: 100000 });
+      }
+      return user;
+    },
+    purgeSyntheticUsers() {
+      const synthetic = new Set(state.users.filter((user) => user.isSynthetic).map((user) => user.id));
+      const withBets = new Set(state.bets.filter((bet) => synthetic.has(bet.userId)).map((bet) => bet.userId));
+      const messages = state.matchChatMessages.filter((message) => synthetic.has(message.userId)).length;
+      state.matchChatMessages = state.matchChatMessages.filter((message) => !synthetic.has(message.userId));
+      const removable = new Set([...synthetic].filter((id) => !withBets.has(id)));
+      state.users = state.users.filter((user) => !removable.has(user.id));
+      state.wallets = state.wallets.filter((wallet) => !removable.has(wallet.userId));
+      save();
+      return { users: removable.size, messages, kept: withBets.size };
+    },
     squadPositions(squadId) {
       const squad = this.squad(squadId);
       const memberIds = new Set(state.squadMembers.filter((member) => member.squadId === squadId).map((member) => member.userId));

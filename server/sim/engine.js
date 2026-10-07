@@ -1,0 +1,196 @@
+// Simulated match-chat crowd. Synthetic users post through the same chat handler real users use, reacting to what
+// the match data says is happening (goals, half-time, full-time, price swings) plus background talk whose volume
+// follows how live and how important the match is. Everything random comes from a seeded generator so runs repeat.
+import { crowdFor, messagesPerMinute } from './importance.js';
+import { generatePopulation, mulberry32, weightedPick, pickOne } from './personas.js';
+import { EMOJI_TAILS, KNOWN_SLOTS, PHRASES, slotsOf } from './phrases.js';
+
+const SHORT_NAMES = {
+  'manchester city': 'City', 'manchester united': 'United', 'tottenham hotspur': 'Spurs', 'brighton and hove albion': 'Brighton', 'nottingham forest': 'Forest',
+  'leeds united': 'Leeds', 'newcastle united': 'Newcastle', 'st. george': 'Giorgis', 'ethiopia bunna': 'Bunna', 'west ham united': 'West Ham',
+  'wolverhampton wanderers': 'Wolves', 'ipswich town': 'Ipswich', 'aston villa': 'Villa', 'crystal palace': 'Palace', 'hull city': 'Hull', 'coventry city': 'Coventry',
+};
+export const shortName = (name) => SHORT_NAMES[String(name || '').toLowerCase()] || String(name || '').replace(/\b(AFC|FC|SC|CF)\b/g, '').replace(/\s+/g, ' ').trim() || String(name || '');
+const norm = (name) => String(name || '').toLowerCase();
+const supports = (club, team) => Boolean(club) && (norm(team).includes(norm(club)) || norm(club).includes(norm(team)));
+
+export const parseScore = (score) => { const match = /(\d+)\D+(\d+)/.exec(String(score || '')); return match ? [Number(match[1]), Number(match[2])] : null; };
+const minuteOf = (event) => { const match = /(\d+)/.exec(String(event.replayMinute || '')); return match ? Number(match[1]) : null; };
+function homePct(event) {
+  const { home, draw, away } = event.odds || {};
+  if (!(home > 0 && away > 0)) return null;
+  const inverse = [1 / home, draw > 0 ? 1 / draw : 0, 1 / away];
+  return Math.round((inverse[0] / inverse.reduce((a, b) => a + b, 0)) * 100);
+}
+const poisson = (rng, lambda) => { let k = 0; let p = 1; const limit = Math.exp(-lambda); do { k += 1; p *= rng(); } while (p > limit); return k - 1; };
+function hashUnit(text) { let h = 2166136261; for (const ch of text) { h ^= ch.charCodeAt(0); h = Math.imul(h, 16777619); } return ((h >>> 0) % 100000) / 100000; }
+
+export function createSimulation({ store, provider, handleMatchChat, now = () => new Date().toISOString(), clock = Date.now, population, config = {} }) {
+  const settings = { maxCrowd: 250, liveCap: 24, preCap: 6, users: 400, seed: 1, perTickCap: 6, repeatWindowMs: 90_000, burstMs: 75_000, ...config };
+  const rng = mulberry32(settings.seed);
+  const people = population || generatePopulation({ count: settings.users, seed: settings.seed });
+  const memory = new Map();
+  const pools = new Map();
+
+  const mem = (id) => { if (!memory.has(id)) memory.set(id, { init: false, status: null, score: null, minute: null, pct: null, pctAt: 0, burstUntil: 0, queue: [], recent: [], lastSpoke: new Map(), seenCards: 0 }); return memory.get(id); };
+
+  function poolFor(event, present) {
+    const cached = pools.get(event.id);
+    if (cached && Math.abs(cached.present - present) <= Math.max(2, present * 0.1) && clock() - cached.at < 60_000) return cached.people;
+    const ranked = people.map((person) => ({ person, key: (supports(person.persona.team, event.home) || supports(person.persona.team, event.away) ? 0 : 1) + hashUnit(`${event.id}|${person.id}`) }));
+    const chosen = ranked.sort((a, b) => a.key - b.key).slice(0, present).map((entry) => entry.person);
+    pools.set(event.id, { present, people: chosen, at: clock() });
+    return chosen;
+  }
+
+  // Supporters of either club are the ones who react loudest to goals and results.
+  function pickSpeaker(event, state, pool, favourFans = false) {
+    const nowMs = clock();
+    const eligible = pool.filter((person) => nowMs - (state.lastSpoke.get(person.id) || 0) > settings.repeatWindowMs);
+    const fan = (person) => supports(person.persona.team, event.home) || supports(person.persona.team, event.away);
+    return eligible.length ? weightedPick(rng, eligible.map((person) => [person, person.persona.rate * (favourFans && fan(person) ? 5 : 1)])) : null;
+  }
+
+  function contextFor(event, speaker, extra = {}) {
+    const home = shortName(event.home); const away = shortName(event.away);
+    const odds = event.odds || {};
+    const homeFav = odds.home && odds.away ? odds.home <= odds.away : true;
+    const loyal = supports(speaker.persona.team, event.home) ? 'home' : supports(speaker.persona.team, event.away) ? 'away' : null;
+    const side = extra.side || loyal || (rng() < 0.5 ? 'home' : 'away');
+    const team = side === 'home' ? home : away;
+    const pct = homePct(event);
+    return {
+      home, away, team, other: side === 'home' ? away : home, fav: homeFav ? home : away, dog: homeFav ? away : home,
+      score: event.score || undefined, minute: event.replayMinute ? String(minuteOf(event)) : undefined, pct: pct == null ? undefined : String(pct),
+      odds: odds[side] ? Number(odds[side]).toFixed(2) : undefined, oddsDraw: odds.draw ? Number(odds.draw).toFixed(2) : undefined, ...extra.values,
+    };
+  }
+
+  // Prefers lines nobody has said recently; when a personality runs out it widens gradually, but never repeats the last few.
+  function chooseLine(situation, speaker, context, state) {
+    const lines = (PHRASES[situation] || []).filter(([text, , personas]) => (!personas || personas.includes(speaker.persona.archetype)) && slotsOf(text).every((slot) => KNOWN_SLOTS.has(slot) && context[slot] !== undefined));
+    const notIn = (recent) => lines.filter(([text]) => !recent.includes(fill(text, context)));
+    const pool = [notIn(state.recent), notIn(state.recent.slice(-12)), notIn(state.recent.slice(-3))].find((candidates) => candidates.length);
+    if (!pool) return null;
+    const languages = [...new Set(pool.map(([, language]) => language))];
+    const language = weightedPick(rng, languages.map((key) => [key, speaker.persona.lang[key] ?? 0.05]));
+    const [text] = pickOne(rng, pool.filter(([, lang]) => lang === language));
+    const base = fill(text, context);
+    const tail = rng() < 0.22 && base.length < 200 ? pickOne(rng, EMOJI_TAILS[language]) : '';
+    return { body: `${base}${tail}`, base };
+  }
+  function fill(text, context) {
+    const odds = /\bdraw\b/i.test(text) && context.oddsDraw ? context.oddsDraw : context.odds;
+    return text.replace(/\{(\w+)\}/g, (_, slot) => (slot === 'odds' ? odds : context[slot]) ?? '');
+  }
+
+  async function post(event, state, speaker, { body, base }, situation) {
+    await store.ensureSyntheticUser?.({ id: speaker.id, name: speaker.name, persona: speaker.persona });
+    const eventKey = encodeURIComponent(event.id);
+    const result = await handleMatchChat({ req: { method: 'POST' }, url: new URL(`http://sim/api/events/${eventKey}/chat`), parts: ['api', 'events', eventKey, 'chat'], userId: speaker.id, isAuthenticated: true, readBody: async () => ({ body }) });
+    if (result?.status !== 201) return null;
+    state.recent = [...state.recent.slice(-59), base];
+    state.lastSpoke.set(speaker.id, clock());
+    return { eventId: event.id, userId: speaker.id, name: speaker.name, body, situation };
+  }
+
+  function sideReaction(speaker, event, winnerSide) {
+    if (!winnerSide) return 'neutral';
+    const mine = supports(speaker.persona.team, event.home) ? 'home' : supports(speaker.persona.team, event.away) ? 'away' : null;
+    return !mine ? 'neutral' : mine === winnerSide ? 'win' : 'loss';
+  }
+
+  // Turns changes in the match data into a few spread-out reactions from different people.
+  function detect(event, state, nowMs) {
+    const triggers = [];
+    const score = parseScore(event.score);
+    const prev = state.score;
+    if (state.init) {
+      if (state.status === 'scheduled' && event.status === 'live') triggers.push({ kind: 'kickoff', count: 3 });
+      if (prev && score && score[0] + score[1] > prev[0] + prev[1]) {
+        const side = score[0] > prev[0] ? 'home' : 'away';
+        const scorer = [...(event.matchEvents || [])].reverse().find((item) => item.outcome === side);
+        triggers.push({ kind: 'goal', side, player: scorer?.player, count: 3 + Math.floor(rng() * 4) });
+      } else if (!prev && score && score[0] + score[1] > 0 && state.status === 'live') {
+        triggers.push({ kind: 'goal', side: score[0] ? 'home' : 'away', count: 3 });
+      }
+      const minute = minuteOf(event);
+      if (event.status === 'live' && state.minute != null && minute != null && state.minute < 45 && minute >= 45) { triggers.push({ kind: 'halftime', count: 3 }); triggers.push({ kind: 'second_half', count: 2, delayMs: 15_000 }); }
+      if (state.status === 'live' && (event.status === 'final' || event.status === 'settled')) triggers.push({ kind: 'fulltime', count: 5, winnerSide: score ? (score[0] > score[1] ? 'home' : score[1] > score[0] ? 'away' : null) : null });
+      const cards = (event.matchEvents || []).filter((item) => item.type === 'red' || item.card === 'red').length;
+      if (cards > state.seenCards) triggers.push({ kind: 'red_card', count: 3 });
+      state.seenCards = cards;
+      const pct = homePct(event);
+      if (pct != null && state.pct != null && Math.abs(pct - state.pct) >= 7 && nowMs - state.pctAt > 20_000) { triggers.push({ kind: 'swing', count: 2, from: state.pct, to: pct }); state.pct = pct; state.pctAt = nowMs; }
+      else if (pct != null && nowMs - state.pctAt > 120_000) { state.pct = pct; state.pctAt = nowMs; }
+    } else { state.pct = homePct(event); state.pctAt = nowMs; state.seenCards = (event.matchEvents || []).filter((item) => item.type === 'red' || item.card === 'red').length; }
+    // A match that restarts (status moves backwards) forgets what it had already said.
+    if (state.status && state.status !== event.status && (event.status === 'scheduled')) { state.queue = []; state.recent = []; }
+    state.init = true; state.status = event.status; state.score = score; state.minute = minuteOf(event);
+    return triggers;
+  }
+
+  function schedule(state, trigger) {
+    const base = clock() + (trigger.delayMs || 0);
+    if (['goal', 'fulltime', 'red_card'].includes(trigger.kind)) state.burstUntil = clock() + settings.burstMs;
+    for (let i = 0; i < trigger.count; i += 1) state.queue.push({ ...trigger, notBefore: base + 1_500 + rng() * 14_000 });
+  }
+
+  function situationFor(event, state, crowd) {
+    if (event.status === 'live') return weightedPick(rng, [['idle_live', 55], ['lean', 12], ['react', 14], ['question', 6], ['tip', 5], ['swing', 0]]);
+    if (event.status === 'final' || event.status === 'settled') return weightedPick(rng, [['fulltime_neutral', 40], ['react', 30], ['tip', 5]]);
+    const hours = (Date.parse(event.scheduledAt || event.startsAt || '') - Date.parse(now())) / 3_600_000;
+    if (hours <= 2) return weightedPick(rng, [['pre_soon', 40], ['pre_near', 25], ['lean', 15], ['question', 10], ['react', 10]]);
+    if (hours <= 24) return weightedPick(rng, [['pre_near', 55], ['question', 12], ['lean', 15], ['react', 12], ['tip', 6]]);
+    return weightedPick(rng, [['pre_far', 60], ['question', 15], ['lean', 10], ['react', 15]]);
+  }
+
+  async function tickEvent(event, dtSeconds, budget) {
+    const nowMs = Date.parse(now());
+    const state = mem(event.id);
+    for (const trigger of detect(event, state, clock())) schedule(state, trigger);
+    const crowd = crowdFor(event, nowMs, settings);
+    if (crowd.present <= 0 && !state.queue.length) return [];
+    const pool = poolFor(event, Math.max(crowd.present, 1));
+    const posted = [];
+    // 1. Reactions to things that just happened.
+    const due = state.queue.filter((item) => item.notBefore <= clock());
+    state.queue = state.queue.filter((item) => item.notBefore > clock());
+    for (const item of due) {
+      if (budget.left <= 0) { state.queue.push(item); continue; }
+      const speaker = pickSpeaker(event, state, pool, ['goal', 'fulltime', 'red_card'].includes(item.kind)); if (!speaker) continue;
+      let situation = item.kind; let extra = {};
+      if (item.kind === 'goal') { const reaction = sideReaction(speaker, event, item.side); situation = reaction === 'win' ? 'goal_cheer' : reaction === 'loss' ? 'goal_groan' : 'goal_neutral'; extra = { side: item.side, values: { player: item.player } }; }
+      else if (item.kind === 'fulltime') { const reaction = sideReaction(speaker, event, item.winnerSide); situation = !item.winnerSide ? 'fulltime_draw' : reaction === 'win' ? 'fulltime_win' : reaction === 'loss' ? 'fulltime_loss' : 'fulltime_neutral'; extra = { side: item.winnerSide || undefined }; }
+      else if (item.kind === 'swing') extra = { side: 'home', values: { from: String(item.from), to: String(item.to) } };
+      const line = chooseLine(situation, speaker, contextFor(event, speaker, extra), state);
+      if (!line) continue;
+      const message = await post(event, state, speaker, line, situation);
+      if (message) { posted.push(message); budget.left -= 1; }
+    }
+    // 2. Background talk, busier for important and live matches, with a burst after big moments.
+    const burst = clock() < state.burstUntil ? 2.5 : 1;
+    const lambda = (messagesPerMinute(crowd, event.status, settings) / 60) * dtSeconds * burst;
+    for (let i = 0, n = lambda > 0 ? Math.min(poisson(rng, lambda), 3) : 0; i < n && budget.left > 0; i += 1) {
+      const speaker = pickSpeaker(event, state, pool); if (!speaker) break;
+      const situation = situationFor(event, state, crowd);
+      const line = chooseLine(situation, speaker, contextFor(event, speaker), state);
+      if (!line) continue;
+      const message = await post(event, state, speaker, line, situation);
+      if (message) { posted.push(message); budget.left -= 1; }
+    }
+    return posted;
+  }
+
+  return {
+    people, settings,
+    async seed() { for (const person of people) await store.ensureSyntheticUser?.({ id: person.id, name: person.name, persona: person.persona }); return people.length; },
+    async tick(dtSeconds = 2) {
+      const events = await provider.getEvents();
+      const budget = { left: settings.perTickCap };
+      const posted = [];
+      for (const event of events) { if (budget.left <= 0) break; posted.push(...await tickEvent(event, dtSeconds, budget)); }
+      return posted;
+    },
+  };
+}

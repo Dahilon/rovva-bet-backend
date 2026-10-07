@@ -10,6 +10,7 @@
     "assets:import": "node --env-file-if-exists=.env server/importAssets.js",
     "replay": "node --env-file-if-exists=.env server/runReplay.js",
     "server": "node --env-file-if-exists=.env server/index.js",
+    "sim:purge": "node --env-file-if-exists=.env server/sim/cli.js purge",
     "db:migrate": "node --env-file-if-exists=.env server/migrate.js",
     "football:sync": "node --env-file-if-exists=.env server/footballIngest.js",
     "test": "node --test",

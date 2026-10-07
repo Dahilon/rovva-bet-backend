@@ -236,6 +236,22 @@ export function createPostgresStore({ connectionString = process.env.DATABASE_UR
       return this.squadMembership(squadId, userId);
     },
     async removeSquadMember(squadId, userId) { await query('DELETE FROM squad_members WHERE squad_id = $1 AND user_id = $2', [squadId, userId]); },
+    async ensureSyntheticUser({ id, name, persona = null }) {
+      await query('INSERT INTO users (id, name, created_at, is_synthetic, persona) VALUES ($1,$2,now(),true,$3) ON CONFLICT (id) DO NOTHING', [id, name, persona ? JSON.stringify(persona) : null]);
+      await query(`INSERT INTO wallets (id, user_id, currency, balance_minor, opening_balance_minor) VALUES ($1,$2,'ETB',100000,100000) ON CONFLICT DO NOTHING`, [`wallet-${id}`, id]);
+    },
+    async purgeSyntheticUsers() {
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        const messages = (await client.query('DELETE FROM match_chat_messages WHERE user_id IN (SELECT id FROM users WHERE is_synthetic)')).rowCount;
+        const keep = (await client.query(`SELECT count(*)::int AS count FROM users u WHERE is_synthetic AND EXISTS (SELECT 1 FROM bets b WHERE b.user_id = u.id)`)).rows[0].count;
+        await client.query(`DELETE FROM wallets WHERE user_id IN (SELECT id FROM users u WHERE is_synthetic AND NOT EXISTS (SELECT 1 FROM bets b WHERE b.user_id = u.id))`);
+        const users = (await client.query(`DELETE FROM users u WHERE is_synthetic AND NOT EXISTS (SELECT 1 FROM bets b WHERE b.user_id = u.id)`)).rowCount;
+        await client.query('COMMIT');
+        return { users, messages, kept: keep };
+      } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
+    },
     async listMatchChat(eventId, { after = 0, limit = 30 } = {}) {
       const columns = `m.seq::int AS seq, m.id, m.event_id AS "eventId", m.user_id AS "userId", COALESCE(m.author_name, u.name) AS name, m.body, m.kind, m.bet_id AS "betId", m.created_at AS "createdAt", u.is_synthetic AS synthetic`;
       const result = after > 0
