@@ -24,7 +24,7 @@ const supports = (club, team) => Boolean(club) && (norm(team).includes(norm(club
 const poisson = (rng, lambda) => { let k = 0; let p = 1; const limit = Math.exp(-lambda); do { k += 1; p *= rng(); } while (p > limit); return k - 1; };
 function hashUnit(text) { let h = 2166136261; for (const ch of text) { h ^= ch.charCodeAt(0); h = Math.imul(h, 16777619); } return ((h >>> 0) % 100000) / 100000; }
 
-export function createSimulation({ store, provider, handleMatchChat, invoke = null, presence = null, now = () => new Date().toISOString(), clock = Date.now, population, feed: customFeed = null, config = {} }) {
+export function createSimulation({ store, provider, handleMatchChat, invoke = null, presence = null, typing = null, now = () => new Date().toISOString(), clock = Date.now, population, feed: customFeed = null, config = {} }) {
   // Each match gets up to `maxCrowd` bots present (hundreds for a big live match). Every bot has their own random timer, and the
   // room's total chat speed (messages a minute, at most liveCap live / preCap before kickoff) is shared out among them.
   const settings = { maxCrowd: 600, crowdExponent: 0.8, liveCap: 120, preCap: 100, rateExponent: 0.9, density: 1, minGapMs: 20_000, burstFactor: 2.5, betLiveCap: 6, betPreCap: 1.2, pickShare: 0.35, maxBetsPerUserPerEvent: 2, users: 2000, seed: 1, maxSquads: 8, squadRateBoost: 1, perTickCap: 150, betsPerTickCap: 3, repeatWindowMs: 90_000, burstMs: 75_000, ...config };
@@ -40,7 +40,7 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
   let rotation = 0;
   const eventIndex = new Map(); // latest view of each event, so squad shares can name teams
 
-  const mem = (id) => { if (!memory.has(id)) memory.set(id, { realCursor: null, repliedAt: new Map(), bets: new Map(), room: null, burstUntil: 0, queue: [], recent: [], lastSpoke: new Map() }); return memory.get(id); };
+  const mem = (id) => { if (!memory.has(id)) memory.set(id, { realCursor: null, repliedAt: new Map(), bets: new Map(), room: null, burstUntil: 0, queue: [], outbox: [], recent: [], lastSpoke: new Map() }); return memory.get(id); };
 
   function poolFor(event, present) {
     const cached = pools.get(event.id);
@@ -102,7 +102,6 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
     const eventKey = encodeURIComponent(event.id);
     const result = await handleMatchChat({ req: { method: 'POST', [SIM_INTERNAL]: true }, url: new URL(`http://sim/api/events/${eventKey}/chat`), parts: ['api', 'events', eventKey, 'chat'], userId: speaker.id, isAuthenticated: true, readBody: async () => ({ body, betId, translations }) });
     if (result?.status !== 201) return null;
-    state.recent = [...state.recent.slice(-59), base];
     state.lastSpoke.set(speaker.id, clock());
     chatStats.messages += 1;
     return { eventId: event.id, userId: speaker.id, name: speaker.name, body, situation };
@@ -135,7 +134,7 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
 
   // A match event makes a share of the room react, each on their own short random delay: a few straight away, a long tail after.
   function scheduleWave(event, state, pool, matchEvent) {
-    if (matchEvent.type === 'restart') { state.queue = []; state.recent = []; state.room = null; return; }
+    if (matchEvent.type === 'restart') { state.queue = []; state.outbox = []; state.recent = []; state.room = null; return; }
     const wave = WAVES[matchEvent.type];
     if (!wave || !pool.length) return;
     const count = Math.min(wave[1], Math.max(2, Math.round(pool.length * wave[0])));
@@ -171,6 +170,26 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
     if (prefix.length < 3 || [line.body, line.translations.en, line.translations.am].some((text) => prefix.length + text.length > 240)) return line;
     return { ...line, body: prefix + line.body, translations: { en: prefix + line.translations.en, am: prefix + line.translations.am } };
   };
+
+  // Like a real chat, a person shows as "typing" for a moment (longer for a longer message) before their message appears.
+  const typingDelay = (line) => Math.min(5_000, 800 + line.body.length * 38 + rng() * 900);
+  function send(event, state, speaker, line, situation, { betId = null, onPosted = null } = {}) {
+    const at = clock() + typingDelay(line);
+    if (typing) { if (!typing.has(event.id)) typing.set(event.id, new Map()); typing.get(event.id).set(speaker.name, at + 600); }
+    state.lastSpoke.set(speaker.id, at); // the gap before their next message counts from when this one appears
+    state.recent = [...state.recent.slice(-59), line.base]; // counts as said straight away, so two people typing at once do not pick the same line
+    state.outbox.push({ at, speaker, line, situation, betId, onPosted });
+  }
+  async function flush(event, state, budget, posted) {
+    const ready = state.outbox.filter((item) => item.at <= clock());
+    state.outbox = state.outbox.filter((item) => item.at > clock());
+    for (const item of ready) {
+      typing?.get(event.id)?.delete(item.speaker.name);
+      if (budget.left <= 0) { state.outbox.push({ ...item, at: clock() + 500 }); continue; }
+      const message = await post(event, state, item.speaker, item.line, item.situation, item.betId);
+      if (message) { posted.push(message); budget.left -= 1; item.onPosted?.(message); }
+    }
+  }
 
   // People answer each other. A question, greeting, pick or opinion from a simulated person can draw one to three replies from others
   // a few seconds later, addressed to them by name; a reply can draw a reply of its own, but never more than two levels deep.
@@ -220,6 +239,7 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
     const pool = poolFor(event, Math.max(crowd.present, 1));
     for (const matchEvent of matchEvents) scheduleWave(event, state, pool, matchEvent);
     const posted = [];
+    await flush(event, state, budget, posted);
     // 1. Reactions to things that just happened, and answers to real people.
     const due = state.queue.filter((item) => item.notBefore <= clock());
     state.queue = state.queue.filter((item) => item.notBefore > clock());
@@ -242,8 +262,7 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
       let line = chooseLine(situation, speaker, contextFor(event, speaker, extra), state);
       if (!line) continue;
       if (item.kind === 'reply') line = addressTo(line, item.mention);
-      const message = await post(event, state, speaker, line, situation);
-      if (message) { posted.push(message); budget.left -= 1; if (item.kind === 'reply' && item.exclude) spawnReplies(event, state, speaker, line, situation, item.depth, item.origin); }
+      send(event, state, speaker, line, situation, { onPosted: item.kind === 'reply' && item.exclude ? () => spawnReplies(event, state, speaker, line, situation, item.depth, item.origin) : null });
     }
     // 2. Everyone else talks on their own random timers: busier for important and live matches, faster after big moments.
     const burst = clock() < state.burstUntil ? settings.burstFactor : 1;
@@ -259,14 +278,13 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
         // Someone who has just spoken (an answer, a reaction) waits at least the minimum gap before their own timer lets them speak again.
         const sinceLast = clock() - (state.lastSpoke.get(id) || 0);
         if (sinceLast < settings.minGapMs) { room.next.set(id, clock() + (settings.minGapMs - sinceLast) + expDelay(mean * 0.1)); continue; }
-        room.next.set(id, clock() + Math.max(settings.minGapMs, expDelay(mean)));
+        room.next.set(id, clock() + 5_000 + Math.max(settings.minGapMs, expDelay(mean))); // 5 s allows for the time spent typing
         if (clock() - dueAt > 5_000) continue; // a timer that fell far behind (paused room, slow tick) is rescheduled, not fired late in a flood
         if (budget.left <= 0) break;
         const situation = situationFor(event, state, crowd);
         const line = chooseLine(situation, speaker, contextFor(event, speaker), state);
         if (!line) continue;
-        const message = await post(event, state, speaker, line, situation);
-        if (message) { posted.push(message); budget.left -= 1; spawnReplies(event, state, speaker, line, situation, 0); }
+        send(event, state, speaker, line, situation, { onPosted: () => spawnReplies(event, state, speaker, line, situation, 0) });
       }
     }
     // 3. Fake-money bets through the real routes; some are announced in chat as picks linked to the real bet.
@@ -285,8 +303,7 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
           const draw = bet.outcome === 'draw';
           const context = contextFor(event, person, { side: draw ? undefined : bet.outcome, values: { stake: String(bet.stake), odds: bet.odds.toFixed(2), ...(draw ? { team: 'the draw' } : {}) } });
           const line = chooseLine('bet_post', person, context, state, { englishOnly: draw });
-          const message = line && await post(event, state, person, line, 'bet_post', bet.betId);
-          if (message) { posted.push(message); budget.left -= 1; }
+          if (line) send(event, state, person, line, 'bet_post', { betId: bet.betId });
         }
       }
     }

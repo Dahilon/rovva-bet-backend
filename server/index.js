@@ -110,7 +110,8 @@ export function createRovvaRequestHandler(options = {}) {
   const now = replay?.now || (() => new Date().toISOString());
   // Replay runs on a clock that moves 60x faster than real time, so "recently active" must stretch with it.
   const presence = new Map(); // matchId -> how many simulated people are in the room right now (empty unless the simulation runs)
-  const handleMatchChat = createMatchChat({ store, idFactory, now, provider, activeWindowMs: replay ? 60 * 10 * 60_000 : undefined, clock: options.chatClock, presence });
+  const typing = new Map(); // matchId -> Map(name -> when they stop showing as typing), filled by the simulation and by real users' typing pings
+  const handleMatchChat = createMatchChat({ store, idFactory, now, provider, activeWindowMs: replay ? 60 * 10 * 60_000 : undefined, clock: options.chatClock, presence, typing });
   const route = async (req, res) => {
     if (req.method === 'OPTIONS') return json(res, 204, {});
       const url = new URL(req.url, 'http://127.0.0.1');
@@ -385,7 +386,7 @@ export function createRovvaRequestHandler(options = {}) {
   // Only public market data is revalidated via ETag; account data is never marked cacheable.
   const withEncoding = (handle) => (req, res) => { res.acceptEncoding = req.headers?.['accept-encoding']; res.cacheable = req.method === 'GET' && /^\/api\/(events|chat\/previews)/.test(String(req.url || '')); res.ifNoneMatch = req.headers?.['if-none-match']; return handle(req, res); };
   const handler = withEncoding(replay ? (req, res) => { const work = pending.then(() => route(req, res)); pending = work.catch(() => {}); return work; } : route);
-  handler.context = { store, provider, handleMatchChat, now, idFactory, handler, presence }; // used by the optional chat simulation
+  handler.context = { store, provider, handleMatchChat, now, idFactory, handler, presence, typing }; // used by the optional chat simulation
   return handler;
 }
 

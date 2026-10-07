@@ -1,6 +1,7 @@
 // Match chat endpoints, kept out of index.js so the request handler only needs one hook.
 // GET  /api/events/:id/chat?after=<seq>&limit=<n>   public; only messages newer than `after` are returned
 // POST /api/events/:id/chat                          rate limited; optional betId must be the poster's own bet
+// POST /api/events/:id/chat/typing                   "I am typing" ping from a signed-in or demo user; shown to others for a few seconds
 import { SIM_INTERNAL } from './sim/trust.js';
 import { languageFrom, localize, trustedTranslations } from './localize.js';
 
@@ -13,17 +14,27 @@ export function cleanChatBody(value) {
   return String(value ?? '').replace(/[\u0000-\u001f\u007f​-‏‪-‮]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, MATCH_CHAT_LIMITS.maxLength);
 }
 
-export function createMatchChat({ store, idFactory, now, provider, authRequired = () => process.env.ROVVA_AUTH_MODE === 'required', clock = Date.now, activeWindowMs = MATCH_CHAT_LIMITS.activeWindowMs, presence = null }) {
+export function createMatchChat({ store, idFactory, now, provider, authRequired = () => process.env.ROVVA_AUTH_MODE === 'required', clock = Date.now, activeWindowMs = MATCH_CHAT_LIMITS.activeWindowMs, presence = null, typing = new Map() }) {
   const recent = new Map(); // userId -> timestamps (ms) of recent posts
 
-  function allowed(userId, at) {
+  function allowed(userId, at, minGapMs = MATCH_CHAT_LIMITS.minGapMs, perMinute = MATCH_CHAT_LIMITS.perMinute) {
     const stamps = (recent.get(userId) || []).filter((stamp) => at - stamp < 60_000);
-    if (stamps.length >= MATCH_CHAT_LIMITS.perMinute || (stamps.length && at - stamps.at(-1) < MATCH_CHAT_LIMITS.minGapMs)) { recent.set(userId, stamps); return false; }
+    if (stamps.length >= perMinute || (stamps.length && at - stamps.at(-1) < minGapMs)) { recent.set(userId, stamps); return false; }
     stamps.push(at);
     recent.set(userId, stamps);
     return true;
   }
 
+  // Who is typing right now in a match: Map(name -> time it stops showing). The simulation fills it before it posts a message and
+  // real users fill it through the typing ping, so both look the same to everyone reading the chat.
+  const typingNow = (eventId) => {
+    const room = typing.get(eventId);
+    if (!room) return { names: [], more: 0 };
+    const nowMs = clock();
+    for (const [name, until] of room) if (until <= nowMs) room.delete(name);
+    const names = [...room.keys()];
+    return { names: names.slice(0, 3), more: Math.max(0, names.length - 3) };
+  };
   const activeSince = () => new Date(Date.parse(now()) - activeWindowMs).toISOString();
   // Who is "chatting": people who spoke recently, or everyone the simulation currently has in the room if that is more.
   const chattingNow = async (eventId, since = activeSince()) => Math.max(await store.matchChatActiveCount(eventId, since), presence?.get(eventId) || 0);
@@ -39,14 +50,26 @@ export function createMatchChat({ store, idFactory, now, provider, authRequired 
       for (const id of ids) previews[id] = { messages: (await store.listMatchChat(id, { after: 0, limit })).map((message) => localize(message, lang)), chatting: await chattingNow(id, since) };
       return { status: 200, body: { previews } };
     }
-    if (!(parts[0] === 'api' && parts[1] === 'events' && parts[2] && parts[3] === 'chat' && parts.length === 4)) return null;
+    const isTyping = parts[0] === 'api' && parts[1] === 'events' && parts[2] && parts[3] === 'chat' && parts[4] === 'typing' && parts.length === 5;
+    if (!isTyping && !(parts[0] === 'api' && parts[1] === 'events' && parts[2] && parts[3] === 'chat' && parts.length === 4)) return null;
     const eventId = decodeURIComponent(parts[2]);
+
+    if (isTyping) {
+      if (req.method !== 'POST') return null;
+      if (authRequired() && !isAuthenticated) return failure(401, 'Log in to join the chat.');
+      const body = await readBody(req);
+      const name = (!isAuthenticated && body.displayName ? cleanChatBody(body.displayName).slice(0, 24) : null) || (await store.user?.(userId))?.name || 'Someone';
+      if (!allowed(`typing:${userId}`, clock(), 1500, 40)) return { status: 204, body: {} };
+      if (!typing.has(eventId)) typing.set(eventId, new Map());
+      typing.get(eventId).set(name, clock() + 4_000);
+      return { status: 204, body: {} };
+    }
 
     if (req.method === 'GET') {
       const after = Math.max(0, Number.parseInt(url.searchParams.get('after') || '0', 10) || 0);
       const limit = Math.min(MATCH_CHAT_LIMITS.maxPageSize, Math.max(1, Number.parseInt(url.searchParams.get('limit') || String(MATCH_CHAT_LIMITS.pageSize), 10) || MATCH_CHAT_LIMITS.pageSize));
       const messages = (await store.listMatchChat(eventId, { after, limit })).map((message) => localize(message, languageFrom(url)));
-      return { status: 200, body: { messages, cursor: messages.length ? messages.at(-1).seq : after, chatting: await chattingNow(eventId) } };
+      return { status: 200, body: { messages, cursor: messages.length ? messages.at(-1).seq : after, chatting: await chattingNow(eventId), typing: typingNow(eventId) } };
     }
 
     if (req.method === 'POST') {
