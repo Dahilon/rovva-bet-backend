@@ -77,19 +77,20 @@ export function timeFactor(event, nowMs) {
   if (hours <= 72) return 0.3;
   if (hours <= 168) return 0.18;
   if (hours <= 336) return 0.07;
+  if (hours <= 720) return 0.03; // even a match a month away has a few early fans
   return 0;
 }
 
-export function crowdFor(event, nowMs, { maxCrowd = 250 } = {}) {
+export function crowdFor(event, nowMs, { maxCrowd = 250, crowdExponent = 1.4 } = {}) {
   const importance = staticImportance(event);
   const time = timeFactor(event, nowMs);
   const fraction = time * (0.25 + 0.75 * importance);
-  return { importance, time, fraction, present: Math.round(maxCrowd * fraction ** 1.4) };
+  return { importance, time, fraction, present: Math.round(maxCrowd * fraction ** crowdExponent) };
 }
 
 // Readable on a phone: a huge live match tops out around two dozen messages a minute (the app shows the newest
 // few), while a quiet fixture a week away gets one every few minutes.
-export function messagesPerMinute(crowd, status, { liveCap = 24, preCap = 6 } = {}) {
+export function messagesPerMinute(crowd, status, { liveCap = 24, preCap = 6, rateExponent = 1.2 } = {}) {
   const cap = status === 'live' ? liveCap : preCap;
-  return cap * crowd.fraction ** 1.2;
+  return cap * crowd.fraction ** rateExponent;
 }

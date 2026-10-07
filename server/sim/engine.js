@@ -8,6 +8,9 @@ import { BET_WEIGHT, betsPerMinute, createBettor } from './betting.js';
 import { AMHARIC, ENGLISH } from './translations.js';
 import { SIM_INTERNAL } from './trust.js';
 import { classifyMessage } from './replies.js';
+import { createCombinedFeed, createManualFeed, createSnapshotFeed, homePct, minuteOf, parseScore } from './matchFeed.js';
+
+export { parseScore };
 
 const SHORT_NAMES = {
   'manchester city': 'City', 'manchester united': 'United', 'tottenham hotspur': 'Spurs', 'brighton and hove albion': 'Brighton', 'nottingham forest': 'Forest',
@@ -18,28 +21,27 @@ export const shortName = (name) => SHORT_NAMES[String(name || '').toLowerCase()]
 const norm = (name) => String(name || '').toLowerCase();
 const supports = (club, team) => Boolean(club) && (norm(team).includes(norm(club)) || norm(club).includes(norm(team)));
 
-export const parseScore = (score) => { const match = /(\d+)\D+(\d+)/.exec(String(score || '')); return match ? [Number(match[1]), Number(match[2])] : null; };
-const minuteOf = (event) => { const match = /(\d+)/.exec(String(event.replayMinute || '')); return match ? Number(match[1]) : null; };
-function homePct(event) {
-  const { home, draw, away } = event.odds || {};
-  if (!(home > 0 && away > 0)) return null;
-  const inverse = [1 / home, draw > 0 ? 1 / draw : 0, 1 / away];
-  return Math.round((inverse[0] / inverse.reduce((a, b) => a + b, 0)) * 100);
-}
 const poisson = (rng, lambda) => { let k = 0; let p = 1; const limit = Math.exp(-lambda); do { k += 1; p *= rng(); } while (p > limit); return k - 1; };
 function hashUnit(text) { let h = 2166136261; for (const ch of text) { h ^= ch.charCodeAt(0); h = Math.imul(h, 16777619); } return ((h >>> 0) % 100000) / 100000; }
 
-export function createSimulation({ store, provider, handleMatchChat, invoke = null, now = () => new Date().toISOString(), clock = Date.now, population, config = {} }) {
-  const settings = { maxCrowd: 250, liveCap: 24, preCap: 6, betLiveCap: 6, betPreCap: 1.2, pickShare: 0.35, maxBetsPerUserPerEvent: 2, users: 400, seed: 1, maxSquads: 8, squadRateBoost: 1, perTickCap: 6, betsPerTickCap: 3, repeatWindowMs: 90_000, burstMs: 75_000, ...config };
+export function createSimulation({ store, provider, handleMatchChat, invoke = null, presence = null, idFactory = null, now = () => new Date().toISOString(), clock = Date.now, population, feed: customFeed = null, config = {} }) {
+  // Each match gets up to `maxCrowd` bots present (hundreds for a big live match). Every bot has their own random timer, and the
+  // room's total chat speed (messages a minute, at most liveCap live / preCap before kickoff) is shared out among them.
+  const settings = { maxCrowd: 600, crowdExponent: 0.8, liveCap: 60, preCap: 40, rateExponent: 0.9, density: 1, minGapMs: 20_000, burstFactor: 2.5, betLiveCap: 6, betPreCap: 1.2, pickShare: 0.35, maxBetsPerUserPerEvent: 2, users: 2000, seed: 1, maxSquads: 8, squadRateBoost: 1, perTickCap: 150, betsPerTickCap: 3, repeatWindowMs: 90_000, burstMs: 75_000, ...config };
   const rng = mulberry32(settings.seed);
   const people = population || generatePopulation({ count: settings.users, seed: settings.seed });
   const memory = new Map();
   const pools = new Map();
+  const warmed = new Set();
   const bettor = invoke ? createBettor({ invoke, rng }) : null;
-  const chatStats = { messages: 0, squadMessages: 0 };
+  const chatStats = { messages: 0, squadMessages: 0, activeBots: 0 };
+  const peopleById = new Map(people.map((person) => [person.id, person]));
+  const manualFeed = createManualFeed();
+  const feed = createCombinedFeed(...(customFeed ? [customFeed] : [createSnapshotFeed()]), manualFeed);
+  let rotation = 0;
   const eventIndex = new Map(); // latest view of each event, so squad shares can name teams
 
-  const mem = (id) => { if (!memory.has(id)) memory.set(id, { realCursor: null, repliedAt: new Map(), bets: new Map(), init: false, status: null, score: null, minute: null, pct: null, pctAt: 0, burstUntil: 0, queue: [], recent: [], lastSpoke: new Map(), seenCards: 0 }); return memory.get(id); };
+  const mem = (id) => { if (!memory.has(id)) memory.set(id, { realCursor: null, repliedAt: new Map(), bets: new Map(), room: null, burstUntil: 0, queue: [], recent: [], lastSpoke: new Map() }); return memory.get(id); };
 
   function poolFor(event, present) {
     const cached = pools.get(event.id);
@@ -113,40 +115,46 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
     return !mine ? 'neutral' : mine === winnerSide ? 'win' : 'loss';
   }
 
-  // Turns changes in the match data into a few spread-out reactions from different people.
-  function detect(event, state, nowMs) {
-    const triggers = [];
-    const score = parseScore(event.score);
-    const prev = state.score;
-    if (state.init) {
-      if (state.status === 'scheduled' && event.status === 'live') triggers.push({ kind: 'kickoff', count: 3 });
-      if (prev && score && score[0] + score[1] > prev[0] + prev[1]) {
-        const side = score[0] > prev[0] ? 'home' : 'away';
-        const scorer = [...(event.matchEvents || [])].reverse().find((item) => item.outcome === side);
-        triggers.push({ kind: 'goal', side, player: scorer?.player, count: 3 + Math.floor(rng() * 4) });
-      } else if (!prev && score && score[0] + score[1] > 0 && state.status === 'live') {
-        triggers.push({ kind: 'goal', side: score[0] ? 'home' : 'away', count: 3 });
-      }
-      const minute = minuteOf(event);
-      if (event.status === 'live' && state.minute != null && minute != null && state.minute < 45 && minute >= 45) { triggers.push({ kind: 'halftime', count: 3 }); triggers.push({ kind: 'second_half', count: 2, delayMs: 15_000 }); }
-      if (state.status === 'live' && (event.status === 'final' || event.status === 'settled')) triggers.push({ kind: 'fulltime', count: 5, winnerSide: score ? (score[0] > score[1] ? 'home' : score[1] > score[0] ? 'away' : null) : null });
-      const cards = (event.matchEvents || []).filter((item) => item.type === 'red' || item.card === 'red').length;
-      if (cards > state.seenCards) triggers.push({ kind: 'red_card', count: 3 });
-      state.seenCards = cards;
-      const pct = homePct(event);
-      if (pct != null && state.pct != null && Math.abs(pct - state.pct) >= 7 && nowMs - state.pctAt > 20_000) { triggers.push({ kind: 'swing', count: 2, from: state.pct, to: pct }); state.pct = pct; state.pctAt = nowMs; }
-      else if (pct != null && nowMs - state.pctAt > 120_000) { state.pct = pct; state.pctAt = nowMs; }
-    } else { state.pct = homePct(event); state.pctAt = nowMs; state.seenCards = (event.matchEvents || []).filter((item) => item.type === 'red' || item.card === 'red').length; }
-    // A match that restarts (status moves backwards) forgets what it had already said.
-    if (state.status && state.status !== event.status && (event.status === 'scheduled')) { state.queue = []; state.recent = []; }
-    state.init = true; state.status = event.status; state.score = score; state.minute = minuteOf(event);
-    return triggers;
+  const expDelay = (meanMs) => -Math.log(1 - rng()) * meanMs;
+  const isFan = (event, person) => supports(person.persona.team, event.home) || supports(person.persona.team, event.away);
+  const meanFor = (person, perMinute, weight) => (60_000 * weight) / (perMinute * person.persona.rate);
+
+  // How much of the room reacts to each kind of match event, and the most people who ever do.
+  const WAVES = { goal: [0.3, 60], fulltime: [0.35, 70], halftime: [0.18, 45], kickoff: [0.15, 40], second_half: [0.08, 20], red_card: [0.2, 40], swing: [0.05, 12] };
+
+  // Weighted choice without replacement: supporters of either club are far likelier to react.
+  function sample(event, pool, count) {
+    return pool.map((person) => ({ person, key: expDelay(1) / (person.persona.rate * (isFan(event, person) ? 5 : 1)) })).sort((a, b) => a.key - b.key).slice(0, count).map((entry) => entry.person);
   }
 
-  function schedule(state, trigger) {
-    const base = clock() + (trigger.delayMs || 0);
-    if (['goal', 'fulltime', 'red_card'].includes(trigger.kind)) state.burstUntil = clock() + settings.burstMs;
-    for (let i = 0; i < trigger.count; i += 1) state.queue.push({ ...trigger, notBefore: base + 1_500 + rng() * 14_000 });
+  function startBurst(state) {
+    const wasQuiet = clock() >= state.burstUntil;
+    state.burstUntil = clock() + settings.burstMs;
+    // Everyone who was about to speak later now speaks sooner.
+    if (wasQuiet && state.room) for (const [id, due] of state.room.next) state.room.next.set(id, clock() + Math.max(0, due - clock()) / settings.burstFactor);
+  }
+
+  // A match event makes a share of the room react, each on their own short random delay: a few straight away, a long tail after.
+  function scheduleWave(event, state, pool, matchEvent) {
+    if (matchEvent.type === 'restart') { state.queue = []; state.recent = []; state.room = null; return; }
+    const wave = WAVES[matchEvent.type];
+    if (!wave || !pool.length) return;
+    const count = Math.min(wave[1], Math.max(2, Math.round(pool.length * wave[0])));
+    const base = clock() + (matchEvent.delayMs || 0);
+    for (const speaker of sample(event, pool, count)) state.queue.push({ ...matchEvent, kind: matchEvent.type, speaker, notBefore: base + 700 + Math.min(30_000, expDelay(6_000)) });
+    if (['goal', 'fulltime', 'red_card'].includes(matchEvent.type)) startBurst(state);
+  }
+
+  // Everyone present has their own timer; people join and leave as the crowd grows and shrinks.
+  function joinRoom(state, pool, perMinute) {
+    const room = state.room || (state.room = { pool: null, next: new Map(), weight: 0 });
+    if (room.pool === pool) return room;
+    room.pool = pool;
+    const present = new Set(pool.map((person) => person.id));
+    for (const id of [...room.next.keys()]) if (!present.has(id)) room.next.delete(id);
+    room.weight = pool.reduce((sum, person) => sum + person.persona.rate, 0);
+    for (const person of pool) if (!room.next.has(person.id)) room.next.set(person.id, clock() + expDelay(perMinute > 0 ? meanFor(person, perMinute, room.weight) : 120_000));
+    return room;
   }
 
   function situationFor(event, state, crowd) {
@@ -164,6 +172,23 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
     if (prefix.length < 3 || [line.body, line.translations.en, line.translations.am].some((text) => prefix.length + text.length > 240)) return line;
     return { ...line, body: prefix + line.body, translations: { en: prefix + line.translations.en, am: prefix + line.translations.am } };
   };
+
+  // A chat opened for the first time already has a conversation behind it: a believable backlog, backdated over the last few minutes.
+  async function warmUp(event, state, pool, perMinute) {
+    if ((await store.listMatchChat(event.id, { after: 0, limit: 15 })).length >= 15) return; // a persistent store already has history
+    const count = Math.min(60, Math.max(12, Math.round(perMinute * 3)));
+    const span = 3 * 60_000; const endMs = Date.parse(now());
+    const crowd = crowdFor(event, endMs, settings);
+    for (let i = 0; i < count; i += 1) {
+      const speaker = pool[Math.floor(rng() * pool.length)];
+      const line = chooseLine(situationFor(event, state, crowd), speaker, contextFor(event, speaker), state);
+      if (!line) continue;
+      await store.ensureSyntheticUser?.({ id: speaker.id, name: speaker.name, persona: speaker.persona });
+      await store.createMatchChatMessage({ id: idFactory('chat'), eventId: event.id, userId: speaker.id, body: line.body, kind: 'user', translations: line.translations, createdAt: new Date(endMs - span + (span / count) * i + rng() * (span / count)).toISOString() });
+      state.recent = [...state.recent.slice(-59), line.base];
+      chatStats.messages += 1;
+    }
+  }
 
   // When a real person writes in a match chat, one or two simulated users answer a few seconds later.
   async function watchReal(event, state) {
@@ -187,22 +212,24 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
     const nowMs = Date.parse(now());
     const state = mem(event.id);
     eventIndex.set(event.id, event);
-    for (const trigger of detect(event, state, clock())) schedule(state, trigger);
     const crowd = crowdFor(event, nowMs, settings);
+    const matchEvents = feed.observe(event, clock());
+    if (crowd.present <= 0 && !state.queue.length && !matchEvents.length) { state.room = null; return []; }
     if (crowd.present > 0) await watchReal(event, state);
-    if (crowd.present <= 0 && !state.queue.length) return [];
     const pool = poolFor(event, Math.max(crowd.present, 1));
+    for (const matchEvent of matchEvents) scheduleWave(event, state, pool, matchEvent);
     const posted = [];
-    // 1. Reactions to things that just happened.
+    // 1. Reactions to things that just happened, and answers to real people.
     const due = state.queue.filter((item) => item.notBefore <= clock());
     state.queue = state.queue.filter((item) => item.notBefore > clock());
     for (const item of due) {
       if (budget.left <= 0) { state.queue.push(item); continue; }
       // A person who writes in the chat should never be ignored, so replies use a short cool-down and fall back to anyone available.
       const isReply = item.kind === 'reply';
-      const speaker = (isReply ? pickSpeaker(event, state, pool, true, 15_000) || pickSpeaker(event, state, pool, true, 0) : pickSpeaker(event, state, pool, ['goal', 'fulltime', 'red_card'].includes(item.kind))); if (!speaker) continue;
+      const speaker = item.speaker || (isReply ? pickSpeaker(event, state, pool, true, 15_000) || pickSpeaker(event, state, pool, true, 0) : pickSpeaker(event, state, pool, true));
+      if (!speaker) continue;
       let situation = item.kind; let extra = {};
-      if (item.kind === 'goal') { const reaction = sideReaction(speaker, event, item.side); situation = reaction === 'win' ? 'goal_cheer' : reaction === 'loss' ? 'goal_groan' : 'goal_neutral'; extra = { side: item.side, values: { player: item.player } }; }
+      if (item.kind === 'goal') { const reaction = sideReaction(speaker, event, item.side); situation = reaction === 'win' ? 'goal_cheer' : reaction === 'loss' ? 'goal_groan' : 'goal_neutral'; extra = { side: item.side, values: { player: item.player, ...(item.score ? { score: item.score } : {}) } }; }
       else if (item.kind === 'fulltime') { const reaction = sideReaction(speaker, event, item.winnerSide); situation = !item.winnerSide ? 'fulltime_draw' : reaction === 'win' ? 'fulltime_win' : reaction === 'loss' ? 'fulltime_loss' : 'fulltime_neutral'; extra = { side: item.winnerSide || undefined }; }
       else if (item.kind === 'swing') extra = { side: 'home', values: { from: String(item.from), to: String(item.to) } };
       else if (item.kind === 'reply') { situation = item.info.kind === 'greeting' ? 'reply_greeting' : item.info.kind === 'question' ? weightedPick(rng, [['lean', 60], ['react', 25], ['idle_live', 15]]) : 'react'; extra = { side: item.info.team || undefined }; }
@@ -212,16 +239,27 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
       const message = await post(event, state, speaker, line, situation);
       if (message) { posted.push(message); budget.left -= 1; }
     }
-    // 2. Background talk, busier for important and live matches, with a burst after big moments.
-    const burst = clock() < state.burstUntil ? 2.5 : 1;
-    const lambda = (messagesPerMinute(crowd, event.status, settings) / 60) * dtSeconds * burst;
-    for (let i = 0, n = lambda > 0 ? Math.min(poisson(rng, lambda), 3) : 0; i < n && budget.left > 0; i += 1) {
-      const speaker = pickSpeaker(event, state, pool); if (!speaker) break;
-      const situation = situationFor(event, state, crowd);
-      const line = chooseLine(situation, speaker, contextFor(event, speaker), state);
-      if (!line) continue;
-      const message = await post(event, state, speaker, line, situation);
-      if (message) { posted.push(message); budget.left -= 1; }
+    // 2. Everyone else talks on their own random timers: busier for important and live matches, faster after big moments.
+    const burst = clock() < state.burstUntil ? settings.burstFactor : 1;
+    const perMinute = messagesPerMinute(crowd, event.status, settings) * settings.density * burst;
+    const room = joinRoom(state, pool, perMinute);
+    presence?.set(event.id, crowd.present > 0 ? room.next.size : 0);
+    if (crowd.present > 0 && perMinute > 0.01 && idFactory && !warmed.has(event.id)) { warmed.add(event.id); await warmUp(event, state, pool, perMinute); }
+    if (perMinute > 0.01 && crowd.present > 0) {
+      for (const [id, dueAt] of room.next) {
+        if (dueAt > clock()) continue;
+        const speaker = peopleById.get(id);
+        if (!speaker) continue;
+        const mean = meanFor(speaker, perMinute, room.weight);
+        room.next.set(id, clock() + Math.max(settings.minGapMs, expDelay(mean)));
+        if (clock() - dueAt > 5_000) continue; // a timer that fell far behind (paused room, slow tick) is rescheduled, not fired late in a flood
+        if (budget.left <= 0) break;
+        const situation = situationFor(event, state, crowd);
+        const line = chooseLine(situation, speaker, contextFor(event, speaker), state);
+        if (!line) continue;
+        const message = await post(event, state, speaker, line, situation);
+        if (message) { posted.push(message); budget.left -= 1; }
+      }
     }
     // 3. Fake-money bets through the real routes; some are announced in chat as picks linked to the real bet.
     if (bettor && event.marketAvailable !== false && ['scheduled', 'live'].includes(event.status)) {
@@ -287,13 +325,19 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
 
   return {
     people, settings,
-    stats: () => ({ messages: chatStats.messages, squadMessages: chatStats.squadMessages, bets: bettor ? { ...bettor.stats, reasons: { ...bettor.stats.reasons } } : null }),
+    // The hook a real match-data feed plugs into: engine.pushMatchEvent('<event id>', { type: 'goal', side: 'home', player: 'Haaland', minute: 23 })
+    pushMatchEvent: (eventId, matchEvent) => manualFeed.push(eventId, matchEvent),
+    stats: () => ({ messages: chatStats.messages, squadMessages: chatStats.squadMessages, activeBots: chatStats.activeBots, bets: bettor ? { ...bettor.stats, reasons: { ...bettor.stats.reasons } } : null }),
     async seed() { for (const person of people) await store.ensureSyntheticUser?.({ id: person.id, name: person.name, persona: person.persona }); return people.length; },
     async tick(dtSeconds = 2) {
       const events = await provider.getEvents();
       const budget = { left: settings.perTickCap, bets: settings.betsPerTickCap };
       const posted = [];
-      for (const event of events) { if (budget.left <= 0) break; posted.push(...await tickEvent(event, dtSeconds, budget)); }
+      // Start from a different match each tick so a busy one cannot use up the whole message budget every time.
+      const order = events.length ? [...events.slice(rotation % events.length), ...events.slice(0, rotation % events.length)] : [];
+      rotation += 1;
+      for (const event of order) { if (budget.left <= 0) break; posted.push(...await tickEvent(event, dtSeconds, budget)); }
+      chatStats.activeBots = [...memory.values()].reduce((sum, state) => sum + (state.room?.next.size || 0), 0);
       posted.push(...await tickSquads(dtSeconds, budget));
       return posted;
     },

@@ -173,7 +173,27 @@ export const AMHARIC = {
   "Hey, good to see you here 👋": "ሰላም፣ እዚህ በማየትዎ ደስ ብሎኛል 👋",
   "Welcome to the chat, {home} or {away}?": "ወደ ውይይቱ እንኳን ደህና መጡ፣ {home} ወይስ {away}?",
   "Selam! Endet nachu?": "ሰላም! እንዴት ናችሁ?",
-  "Selam, des yilal! Man yashenfal?": "ሰላም፣ ደስ ይላል! ማን ያሸንፋል?"
+  "Selam, des yilal! Man yashenfal?": "ሰላም፣ ደስ ይላል! ማን ያሸንፋል?",
+  "WHAT A GOAL!!": "እንዴት ያለ ጎል ነው!!",
+  "Get in!! {team}!": "ግቡ!! {team}!",
+  "Yesss!! {score}": "አዎ!! {score}",
+  "{player} is a machine!": "{player} ማሽን ነው!",
+  "That is why I backed {team}!": "ለዚህ ነው {team}ን የደገፍኩት!",
+  "Gooool! Des yilal {team}!": "ጎልልል! ደስ ይላል {team}!",
+  "No no no...": "አይ አይ አይ...",
+  "How did we let that in?!": "እንዴት እንዲህ አይነት ጎል ገባብን?!",
+  "Wake up {team}, come on!": "ንቁ {team}፣ ኑ እንጂ!",
+  "Season in a nutshell 😩": "የውድድር ዘመኑ በአጭሩ 😩",
+  "What a strike!": "እንዴት ያለ ምት ነው!",
+  "{score}! Game on": "{score}! ጨዋታው ተፋፍሟል",
+  "Market is going to move on that one": "ገበያው በዚህ ይንቀሳቀሳል",
+  "Gol! Ayyy {player}!": "ጎል! አይይ {player}!",
+  "Beautiful result, {score}": "ያማረ ውጤት፣ {score}",
+  "Heartbreaking": "ልብ ሰባሪ",
+  "{score}. What a match!": "{score}። እንዴት ያለ ጨዋታ ነው!",
+  "Breather time, {score}": "የእረፍት ጊዜ፣ {score}",
+  "Half time, grab a drink ☕": "እረፍት፣ መጠጥ እንያዝ ☕",
+  "Come on {team}!": "ኑ {team}!"
 };
 
 export const ENGLISH = {
@@ -213,5 +233,14 @@ export const ENGLISH = {
   "መልካም እድል ለሁላችሁ!": "Good luck to you all!",
   "የዛሬ ምርጫዬ {team} ነው — {odds}x": "My pick today is {team} — {odds}x",
   "ሰላም! እንኳን ደህና መጡ": "Hello! Welcome",
-  "ሰላም! ዛሬ ማንን ትደግፋላችሁ?": "Hello! Who are you supporting today?"
+  "ሰላም! ዛሬ ማንን ትደግፋላችሁ?": "Hello! Who are you supporting today?",
+  "አሪፍ ጎል! {team}!": "Brilliant goal! {team}!",
+  "ጎልልል! እንዴት ደስ ይላል!": "Goaaal! How wonderful!",
+  "ኧረ በጣም ያማል!": "Oh, this really hurts!",
+  "እንዴት ተቆጠረብን!": "How did we concede that!",
+  "ዋው! ምን አይነት ጎል!": "Wow! What a goal!",
+  "ደስ ይላል! {score}": "Wonderful! {score}",
+  "ያማል!": "It hurts!",
+  "ምርጥ ጨዋታ ነበር": "It was a great match",
+  "እረፍት፣ ቡና እንጠጣ ☕": "Half time, let's have a coffee ☕"
 };

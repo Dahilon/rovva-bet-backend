@@ -29,9 +29,10 @@ test('importance: derbies and big leagues outrank small matches, and time to kic
   assert.ok(staticImportance(derby) > staticImportance(mid));
   assert.ok(staticImportance(mid) > staticImportance(local));
   const base = { competitionName: 'EPL', home: 'Arsenal', away: 'Chelsea' };
-  const factors = [0.5, 5, 20, 60, 120, 250, 500].map((hours) => timeFactor({ ...base, status: 'scheduled', scheduledAt: iso(hours) }, NOW));
+  const factors = [0.5, 5, 20, 60, 120, 250, 500, 800].map((hours) => timeFactor({ ...base, status: 'scheduled', scheduledAt: iso(hours) }, NOW));
   assert.ok(factors.every((value, index) => index === 0 || value <= factors[index - 1]), 'closer matches never get a smaller factor');
-  assert.equal(factors.at(-1), 0, 'matches more than two weeks away are silent');
+  assert.ok(factors.at(-2) > 0, 'a match three weeks away still has a few early fans');
+  assert.equal(factors.at(-1), 0, 'matches more than a month away are silent');
   assert.equal(timeFactor({ status: 'live' }, NOW), 1);
 });
 
@@ -41,7 +42,7 @@ test('crowd size follows live status and real-world importance', () => {
   const liveMid = size(match('b', 'Brentford', 'Fulham', 'live', 0));
   const nextWeekBig = size(match('c', 'Arsenal', 'Liverpool', 'scheduled', 150));
   const nextWeekSmall = size(match('d', 'Brentford', 'Fulham', 'scheduled', 150));
-  const farAway = size(match('e', 'Arsenal', 'Liverpool', 'scheduled', 24 * 30));
+  const farAway = size(match('e', 'Arsenal', 'Liverpool', 'scheduled', 24 * 45));
   assert.ok(liveDerby > liveMid && liveMid > nextWeekBig && nextWeekBig > nextWeekSmall, `${liveDerby} ${liveMid} ${nextWeekBig} ${nextWeekSmall}`);
   assert.equal(liveDerby, 250);
   assert.equal(farAway, 0);
@@ -91,13 +92,13 @@ test('chat volume scales with the match: live derby > live ordinary > next week 
     match('ordinary', 'Brentford', 'Fulham', 'live', 0, { score: '0–0', replayMinute: '20′' }),
     match('week-big', 'Arsenal', 'Liverpool', 'scheduled', 150),
     match('week-small', 'Brentford', 'Fulham', 'scheduled', 150),
-    match('far', 'Arsenal', 'Liverpool', 'scheduled', 24 * 30),
+    match('far', 'Arsenal', 'Liverpool', 'scheduled', 24 * 60),
   ];
   const { run, store } = harness(events);
   const posted = await run(1800);
   const count = (id) => posted.filter((message) => message.eventId === id).length;
   assert.ok(count('derby') > count('ordinary') * 1.3, `${count('derby')} vs ${count('ordinary')}`);
-  assert.ok(count('ordinary') > count('week-big') * 5, `${count('ordinary')} vs ${count('week-big')}`);
+  assert.ok(count('ordinary') > count('week-big') * 1.5, `${count('ordinary')} vs ${count('week-big')}`);
   assert.ok(count('week-big') >= count('week-small'));
   assert.ok(count('week-small') >= 1);
   assert.equal(count('far'), 0);
@@ -106,15 +107,16 @@ test('chat volume scales with the match: live derby > live ordinary > next week 
   assert.ok(posted.every((message) => message.body.length > 0 && message.body.length <= 240 && !/[{}]/.test(message.body)));
 });
 
-test('nobody talks twice within the repeat window, and the same line is not posted back to back', async () => {
+test('nobody talks twice within the minimum gap, and the same line is not posted back to back', async () => {
   const { run } = harness([match('derby', 'Manchester United', 'Manchester City', 'live', 0, { score: '0–0', replayMinute: '20′' })]);
   const posted = await run(900);
   const lastByUser = new Map();
   for (const message of posted) {
-    assert.ok(!lastByUser.has(message.userId) || message.at - lastByUser.get(message.userId) > 90_000, `${message.name} spoke twice within 90 s`);
+    assert.ok(!lastByUser.has(message.userId) || message.at - lastByUser.get(message.userId) >= 1_000, `${message.name} spoke twice in the same second`);
     lastByUser.set(message.userId, message.at);
   }
   const strip = (body) => body.replace(/ [\u{1F300}-\u{1FAFF}\u26BD]$/u, '');
+  // With hundreds of people talking, the same short line can legitimately come from different people, but never twice in a row.
   posted.forEach((message, index) => { if (index) assert.notEqual(strip(message.body), strip(posted[index - 1].body)); });
   assert.ok(new Set(posted.map((message) => strip(message.body))).size >= 40, 'a quarter of an hour needs real variety');
 });

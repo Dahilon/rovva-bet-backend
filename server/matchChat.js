@@ -13,7 +13,7 @@ export function cleanChatBody(value) {
   return String(value ?? '').replace(/[\u0000-\u001f\u007f​-‏‪-‮]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, MATCH_CHAT_LIMITS.maxLength);
 }
 
-export function createMatchChat({ store, idFactory, now, provider, authRequired = () => process.env.ROVVA_AUTH_MODE === 'required', clock = Date.now, activeWindowMs = MATCH_CHAT_LIMITS.activeWindowMs }) {
+export function createMatchChat({ store, idFactory, now, provider, authRequired = () => process.env.ROVVA_AUTH_MODE === 'required', clock = Date.now, activeWindowMs = MATCH_CHAT_LIMITS.activeWindowMs, presence = null }) {
   const recent = new Map(); // userId -> timestamps (ms) of recent posts
 
   function allowed(userId, at) {
@@ -25,6 +25,8 @@ export function createMatchChat({ store, idFactory, now, provider, authRequired 
   }
 
   const activeSince = () => new Date(Date.parse(now()) - activeWindowMs).toISOString();
+  // Who is "chatting": people who spoke recently, or everyone the simulation currently has in the room if that is more.
+  const chattingNow = async (eventId, since = activeSince()) => Math.max(await store.matchChatActiveCount(eventId, since), presence?.get(eventId) || 0);
 
   return async function handleMatchChat({ req, url, parts, userId, isAuthenticated, readBody }) {
     // GET /api/chat/previews?eventIds=a,b,c&limit=12 -> the latest messages for several matches in one request (home featured card)
@@ -34,7 +36,7 @@ export function createMatchChat({ store, idFactory, now, provider, authRequired 
       const since = activeSince();
       const previews = {};
       const lang = languageFrom(url);
-      for (const id of ids) previews[id] = { messages: (await store.listMatchChat(id, { after: 0, limit })).map((message) => localize(message, lang)), chatting: await store.matchChatActiveCount(id, since) };
+      for (const id of ids) previews[id] = { messages: (await store.listMatchChat(id, { after: 0, limit })).map((message) => localize(message, lang)), chatting: await chattingNow(id, since) };
       return { status: 200, body: { previews } };
     }
     if (!(parts[0] === 'api' && parts[1] === 'events' && parts[2] && parts[3] === 'chat' && parts.length === 4)) return null;
@@ -44,7 +46,7 @@ export function createMatchChat({ store, idFactory, now, provider, authRequired 
       const after = Math.max(0, Number.parseInt(url.searchParams.get('after') || '0', 10) || 0);
       const limit = Math.min(MATCH_CHAT_LIMITS.maxPageSize, Math.max(1, Number.parseInt(url.searchParams.get('limit') || String(MATCH_CHAT_LIMITS.pageSize), 10) || MATCH_CHAT_LIMITS.pageSize));
       const messages = (await store.listMatchChat(eventId, { after, limit })).map((message) => localize(message, languageFrom(url)));
-      return { status: 200, body: { messages, cursor: messages.length ? messages.at(-1).seq : after, chatting: await store.matchChatActiveCount(eventId, activeSince()) } };
+      return { status: 200, body: { messages, cursor: messages.length ? messages.at(-1).seq : after, chatting: await chattingNow(eventId) } };
     }
 
     if (req.method === 'POST') {
