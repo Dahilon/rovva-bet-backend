@@ -36,7 +36,7 @@ function setup() {
 }
 const LIVE = 'al-ahly-esperance'; // a live match in the default provider, so there is a crowd
 
-test('a real person who says hello is greeted by name; old history and other bots are not answered', async () => {
+test('a real person who says hello is greeted by name, and old history is not answered', async () => {
   await withSimulation(async () => {
     const { store, invoke, sim, run } = setup();
     await sim.seed();
@@ -53,9 +53,6 @@ test('a real person who says hello is greeted by name; old history and other bot
     assert.ok(replies.every((message) => /^sim-/.test(message.userId) && message.synthetic), 'replies come from simulated users');
     assert.ok(replies.every((message) => message.translations?.en?.startsWith('@Meron ') && message.translations?.am?.startsWith('@Meron ')), 'the name is in both language versions');
     assert.ok(replies.every((message) => /[ሀ-፿]/.test(message.translations.am)), 'the Amharic version is in Ge\'ez');
-    // Bots never answer each other.
-    const all = (await store.listMatchChat(LIVE, { limit: 100 }));
-    assert.equal(all.filter((message) => message.body.startsWith('@sim') || /^@\w+_\w+ /.test(message.body)).length, 0);
   });
 });
 

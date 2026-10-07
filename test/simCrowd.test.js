@@ -107,28 +107,34 @@ test('"chatting" counts everyone in the room straight away, not just people who 
   assert.ok(presence.get('derby') >= 400);
 });
 
-test('a chat opened for the first time already has a backlog of conversation, once, spread over the last few minutes', async () => {
-  const store = createDevelopmentStore({ persist: false });
-  let wall = 1_000_000; let counter = 0;
-  const events = [live('derby', 'Manchester United', 'Manchester City')];
-  const provider = { getEvents: async () => events, getEvent: async (id) => events.find((event) => event.id === id) || null };
-  const handleMatchChat = createMatchChat({ store, idFactory: (prefix) => `${prefix}-${++counter}`, now: () => new Date(NOW).toISOString(), provider, authRequired: () => false, clock: () => wall });
-  const make = () => createSimulation({ store, provider, handleMatchChat, idFactory: (prefix) => `${prefix}-${++counter}`, now: () => new Date(NOW).toISOString(), clock: () => wall, config: { seed: 4, users: 1500 } });
-  const sim = make();
+test('nothing is pre-written: a room starts empty and the people in it begin talking straight away', async () => {
+  const { sim, run, store, clockNow } = harness([live('derby', 'Manchester United', 'Manchester City')], { users: 1500 });
   await sim.seed();
-  wall += 2000; await sim.tick(2);
-  const backlog = await store.listMatchChat('derby', { limit: 100 });
-  assert.ok(backlog.length >= 50, `only ${backlog.length} messages in the latest page`);
-  const all = await store.listMatchChat('derby', { limit: 400 });
-  assert.ok(all.length >= 200, `only ${all.length} messages in the backlog`);
-  const times = all.map((message) => Date.parse(message.createdAt));
-  assert.ok(Math.max(...times) - Math.min(...times) > 60 * 60_000, 'the backlog spans the last couple of hours, not a single moment');
-  assert.ok(new Set(all.map((message) => message.userId)).size >= 80, 'many different people'); 
-  assert.ok(all.every((message) => message.translations?.en && message.translations?.am));
-  const before = (await store.listMatchChat('derby', { limit: 200 })).length;
-  for (let i = 0; i < 5; i += 1) { wall += 2000; await sim.tick(2); }
-  const second = make();
-  wall += 2000; await second.tick(2); // a restart on a store that already has history adds no second backlog
-  const after = (await store.listMatchChat('derby', { limit: 400 })).length;
-  assert.ok(after - before < 60, `${after - before} messages appeared instead of a few`);
+  assert.equal((await store.listMatchChat('derby', { limit: 10 })).length, 0, 'no messages exist before anyone has spoken');
+  const first = await run(60);
+  const speakers = new Set(first.map((message) => message.userId));
+  assert.ok(first.length >= 15, `only ${first.length} messages in the first minute`);
+  assert.ok(speakers.size >= 12, `only ${speakers.size} different people in the first minute`);
+  const stored = await store.listMatchChat('derby', { limit: 100 });
+  assert.ok(stored.every((message) => Date.parse(message.createdAt) >= Date.parse(new Date(NOW).toISOString()) - 1), 'every message is from now, none backdated');
+  assert.ok(clockNow() > 0);
+});
+
+test('people answer each other: replies to what others said, addressed by name, sometimes going back and forth', async () => {
+  const { sim, run } = harness([live('derby', 'Manchester United', 'Manchester City')], { users: 1500, seed: 6 });
+  await sim.seed();
+  const posted = await run(900);
+  const lastByName = new Map(); // name -> { at, userId } of what they most recently said in this room
+  const replies = [];
+  for (const message of posted) {
+    const match = /^@(\S+) /.exec(message.body);
+    if (match && lastByName.has(match[1])) replies.push({ ...message, to: match[1], toUser: lastByName.get(match[1]).userId, waited: message.at - lastByName.get(match[1]).at });
+    lastByName.set(message.name, { at: message.at, userId: message.userId });
+  }
+  assert.ok(replies.length >= posted.length * 0.08, `only ${replies.length} of ${posted.length} messages are replies to someone`);
+  assert.ok(replies.every((reply) => reply.toUser !== reply.userId), 'nobody answers themselves');
+  assert.ok(replies.every((reply) => reply.waited >= 0 && reply.waited < 180_000), 'replies come soon after what they answer');
+  const pairs = replies.filter((reply) => replies.some((other) => other.userId === reply.toUser && other.toUser === reply.userId && other.at > reply.at));
+  assert.ok(pairs.length >= 2, `${pairs.length} back-and-forth exchanges`);
+  assert.ok(replies.every((reply) => !/^@\S+ @\S+ /.test(reply.body)), 'a reply addresses one person');
 });

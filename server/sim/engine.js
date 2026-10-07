@@ -24,15 +24,14 @@ const supports = (club, team) => Boolean(club) && (norm(team).includes(norm(club
 const poisson = (rng, lambda) => { let k = 0; let p = 1; const limit = Math.exp(-lambda); do { k += 1; p *= rng(); } while (p > limit); return k - 1; };
 function hashUnit(text) { let h = 2166136261; for (const ch of text) { h ^= ch.charCodeAt(0); h = Math.imul(h, 16777619); } return ((h >>> 0) % 100000) / 100000; }
 
-export function createSimulation({ store, provider, handleMatchChat, invoke = null, presence = null, idFactory = null, now = () => new Date().toISOString(), clock = Date.now, population, feed: customFeed = null, config = {} }) {
+export function createSimulation({ store, provider, handleMatchChat, invoke = null, presence = null, now = () => new Date().toISOString(), clock = Date.now, population, feed: customFeed = null, config = {} }) {
   // Each match gets up to `maxCrowd` bots present (hundreds for a big live match). Every bot has their own random timer, and the
   // room's total chat speed (messages a minute, at most liveCap live / preCap before kickoff) is shared out among them.
-  const settings = { maxCrowd: 600, crowdExponent: 0.8, liveCap: 60, preCap: 40, rateExponent: 0.9, density: 1, minGapMs: 20_000, burstFactor: 2.5, warmBacklog: 220, warmSpanMs: 120 * 60_000, warmRoomsPerTick: 3, betLiveCap: 6, betPreCap: 1.2, pickShare: 0.35, maxBetsPerUserPerEvent: 2, users: 2000, seed: 1, maxSquads: 8, squadRateBoost: 1, perTickCap: 150, betsPerTickCap: 3, repeatWindowMs: 90_000, burstMs: 75_000, ...config };
+  const settings = { maxCrowd: 600, crowdExponent: 0.8, liveCap: 60, preCap: 40, rateExponent: 0.9, density: 1, minGapMs: 20_000, burstFactor: 2.5, betLiveCap: 6, betPreCap: 1.2, pickShare: 0.35, maxBetsPerUserPerEvent: 2, users: 2000, seed: 1, maxSquads: 8, squadRateBoost: 1, perTickCap: 150, betsPerTickCap: 3, repeatWindowMs: 90_000, burstMs: 75_000, ...config };
   const rng = mulberry32(settings.seed);
   const people = population || generatePopulation({ count: settings.users, seed: settings.seed });
   const memory = new Map();
   const pools = new Map();
-  const warmed = new Set();
   const bettor = invoke ? createBettor({ invoke, rng }) : null;
   const chatStats = { messages: 0, squadMessages: 0, activeBots: 0 };
   const peopleById = new Map(people.map((person) => [person.id, person]));
@@ -173,25 +172,23 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
     return { ...line, body: prefix + line.body, translations: { en: prefix + line.translations.en, am: prefix + line.translations.am } };
   };
 
-  // A chat opened for the first time already has a conversation behind it: a couple of hundred messages from different people,
-  // backdated over the last couple of hours with natural clusters and gaps, so the page looks lived-in straight away.
-  async function warmUp(event, state, pool) {
-    const existing = (await store.listMatchChat(event.id, { after: 0, limit: 60 })).length;
-    if (existing >= 60) return; // a persistent store already has plenty of history
-    const count = settings.warmBacklog - existing;
-    const endMs = Date.parse(now()) - 20_000;
-    const crowd = crowdFor(event, endMs, settings);
-    const offsets = Array.from({ length: count }, () => rng() ** 1.4).sort((a, b) => a - b); // a little denser towards now
-    const ensured = new Set();
-    for (const offset of offsets) {
-      const speaker = pool[Math.floor(rng() * pool.length)];
-      const line = chooseLine(situationFor(event, state, crowd), speaker, contextFor(event, speaker), state);
-      if (!line) continue;
-      if (!ensured.has(speaker.id)) { ensured.add(speaker.id); await store.ensureSyntheticUser?.({ id: speaker.id, name: speaker.name, persona: speaker.persona }); }
-      await store.createMatchChatMessage({ id: idFactory('chat'), eventId: event.id, userId: speaker.id, body: line.body, kind: 'user', translations: line.translations, createdAt: new Date(endMs - settings.warmSpanMs * (1 - offset)).toISOString() });
-      state.recent = [...state.recent.slice(-59), line.base];
-      chatStats.messages += 1;
+  // People answer each other. A question, greeting, pick or opinion from a simulated person can draw one to three replies from others
+  // a few seconds later, addressed to them by name; a reply can draw a reply of its own, but never more than two levels deep.
+  const REPLY_CHANCE = { question: 0.75, greeting: 0.5, pick: 0.3, generic: 0.1 };
+  const queueReply = (state, author, info, extra) => state.queue.push({ kind: 'reply', info, mention: author.name, exclude: author.id, ...extra });
+  function spawnReplies(event, state, author, line, situation, depth, origin = null) {
+    if (depth >= 3) return;
+    if (depth >= 1) {
+      // Someone who just got an answer usually answers back; now and then a third person joins in.
+      if (origin && rng() < 0.4) queueReply(state, author, { kind: 'generic' }, { speaker: origin, depth: depth + 1, notBefore: clock() + 3_000 + expDelay(5_000) });
+      else if (rng() < 0.08) queueReply(state, author, { kind: 'generic' }, { depth: depth + 1, origin, notBefore: clock() + 3_000 + expDelay(6_000) });
+      return;
     }
+    const info = classifyMessage(line.base, event, shortName);
+    const kind = ['lean', 'bet_post'].includes(situation) ? 'pick' : info.kind === 'goal' ? 'generic' : info.kind;
+    if (rng() >= (REPLY_CHANCE[kind] ?? 0.1)) return;
+    const count = kind === 'question' ? weightedPick(rng, [[1, 50], [2, 35], [3, 15]]) : rng() < 0.7 ? 1 : 2;
+    for (let i = 0; i < count; i += 1) queueReply(state, author, kind === 'pick' ? { kind: 'generic', team: info.team } : info, { depth: 1, origin: author, notBefore: clock() + 3_000 + expDelay(5_000) + i * 3_000 });
   }
 
   // When a real person writes in a match chat, one or two simulated users answer a few seconds later.
@@ -208,7 +205,7 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
       state.repliedAt.set(message.userId, clock());
       const info = classifyMessage(message.body, event, shortName);
       const replies = rng() < 0.55 ? 2 : 1;
-      for (let i = 0; i < replies; i += 1) state.queue.push({ kind: 'reply', info, mention: message.name, notBefore: clock() + 3_000 + rng() * 9_000 + i * 4_000 });
+      for (let i = 0; i < replies; i += 1) state.queue.push({ kind: 'reply', info, mention: message.name, depth: 1, notBefore: clock() + 3_000 + rng() * 9_000 + i * 4_000 });
     }
   }
 
@@ -230,8 +227,13 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
       if (budget.left <= 0) { state.queue.push(item); continue; }
       // A person who writes in the chat should never be ignored, so replies use a short cool-down and fall back to anyone available.
       const isReply = item.kind === 'reply';
-      const speaker = item.speaker || (isReply ? pickSpeaker(event, state, pool, true, 15_000) || pickSpeaker(event, state, pool, true, 0) : pickSpeaker(event, state, pool, true));
+      let speaker = item.speaker;
+      for (let attempt = 0; !speaker && attempt < 4; attempt += 1) {
+        const candidate = isReply ? pickSpeaker(event, state, pool, true, Math.min(15_000, settings.minGapMs)) || (item.exclude ? null : pickSpeaker(event, state, pool, true, 0)) : pickSpeaker(event, state, pool, true);
+        if (candidate && candidate.id !== item.exclude) speaker = candidate;
+      }
       if (!speaker) continue;
+      if (item.exclude && clock() - (state.lastSpoke.get(speaker.id) || 0) < Math.min(15_000, settings.minGapMs)) { state.queue.push({ ...item, notBefore: clock() + 2_000, retries: (item.retries || 0) + 1 }); if (item.retries > 3) state.queue.pop(); continue; }
       let situation = item.kind; let extra = {};
       if (item.kind === 'goal') { const reaction = sideReaction(speaker, event, item.side); situation = reaction === 'win' ? 'goal_cheer' : reaction === 'loss' ? 'goal_groan' : 'goal_neutral'; extra = { side: item.side, values: { player: item.player, ...(item.score ? { score: item.score } : {}) } }; }
       else if (item.kind === 'fulltime') { const reaction = sideReaction(speaker, event, item.winnerSide); situation = !item.winnerSide ? 'fulltime_draw' : reaction === 'win' ? 'fulltime_win' : reaction === 'loss' ? 'fulltime_loss' : 'fulltime_neutral'; extra = { side: item.winnerSide || undefined }; }
@@ -241,20 +243,22 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
       if (!line) continue;
       if (item.kind === 'reply') line = addressTo(line, item.mention);
       const message = await post(event, state, speaker, line, situation);
-      if (message) { posted.push(message); budget.left -= 1; }
+      if (message) { posted.push(message); budget.left -= 1; if (item.kind === 'reply' && item.exclude) spawnReplies(event, state, speaker, line, situation, item.depth, item.origin); }
     }
     // 2. Everyone else talks on their own random timers: busier for important and live matches, faster after big moments.
     const burst = clock() < state.burstUntil ? settings.burstFactor : 1;
     const perMinute = messagesPerMinute(crowd, event.status, settings) * settings.density * burst;
     const room = joinRoom(state, pool, perMinute);
     presence?.set(event.id, crowd.present > 0 ? room.next.size : 0);
-    if (crowd.present > 0 && perMinute > 0.01 && idFactory && !warmed.has(event.id) && budget.warm > 0) { warmed.add(event.id); budget.warm -= 1; await warmUp(event, state, pool); }
     if (perMinute > 0.01 && crowd.present > 0) {
       for (const [id, dueAt] of room.next) {
         if (dueAt > clock()) continue;
         const speaker = peopleById.get(id);
         if (!speaker) continue;
         const mean = meanFor(speaker, perMinute, room.weight);
+        // Someone who has just spoken (an answer, a reaction) waits at least the minimum gap before their own timer lets them speak again.
+        const sinceLast = clock() - (state.lastSpoke.get(id) || 0);
+        if (sinceLast < settings.minGapMs) { room.next.set(id, clock() + (settings.minGapMs - sinceLast) + expDelay(mean * 0.1)); continue; }
         room.next.set(id, clock() + Math.max(settings.minGapMs, expDelay(mean)));
         if (clock() - dueAt > 5_000) continue; // a timer that fell far behind (paused room, slow tick) is rescheduled, not fired late in a flood
         if (budget.left <= 0) break;
@@ -262,7 +266,7 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
         const line = chooseLine(situation, speaker, contextFor(event, speaker), state);
         if (!line) continue;
         const message = await post(event, state, speaker, line, situation);
-        if (message) { posted.push(message); budget.left -= 1; }
+        if (message) { posted.push(message); budget.left -= 1; spawnReplies(event, state, speaker, line, situation, 0); }
       }
     }
     // 3. Fake-money bets through the real routes; some are announced in chat as picks linked to the real bet.
@@ -335,7 +339,7 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
     async seed() { for (const person of people) await store.ensureSyntheticUser?.({ id: person.id, name: person.name, persona: person.persona }); return people.length; },
     async tick(dtSeconds = 2) {
       const events = await provider.getEvents();
-      const budget = { left: settings.perTickCap, bets: settings.betsPerTickCap, warm: settings.warmRoomsPerTick };
+      const budget = { left: settings.perTickCap, bets: settings.betsPerTickCap };
       const posted = [];
       // Start from a different match each tick so a busy one cannot use up the whole message budget every time.
       const order = events.length ? [...events.slice(rotation % events.length), ...events.slice(0, rotation % events.length)] : [];
