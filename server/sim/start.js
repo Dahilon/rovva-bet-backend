@@ -5,7 +5,7 @@ import { createInvoker } from './invoke.js';
 
 export function simulationConfig(env = process.env) {
   const number = (key, fallback) => { const value = Number(env[key]); return Number.isFinite(value) && value > 0 ? value : fallback; };
-  return { users: number('ROVVA_SIM_USERS', 2000), maxCrowd: number('ROVVA_SIM_MAX_CROWD', 600), density: number('ROVVA_SIM_DENSITY', 1), seed: number('ROVVA_SIM_SEED', 1), liveCap: number('ROVVA_SIM_LIVE_MSGS_PER_MIN', 60), preCap: number('ROVVA_SIM_PRE_MSGS_PER_MIN', 40), intervalMs: number('ROVVA_SIM_INTERVAL_MS', 1000), squadRateBoost: number('ROVVA_SIM_SQUAD_BOOST', 1) };
+  return { users: number('ROVVA_SIM_USERS', 2000), maxCrowd: number('ROVVA_SIM_MAX_CROWD', 600), density: number('ROVVA_SIM_DENSITY', 1), seed: number('ROVVA_SIM_SEED', 1), liveCap: number('ROVVA_SIM_LIVE_MSGS_PER_MIN', 60), preCap: number('ROVVA_SIM_PRE_MSGS_PER_MIN', 40), intervalMs: number('ROVVA_SIM_INTERVAL_MS', 1000), squadRateBoost: number('ROVVA_SIM_SQUAD_BOOST', 1), warmBacklog: number('ROVVA_SIM_BACKLOG', 220) };
 }
 
 export function startSimulation(context, { env = process.env, logger = console } = {}) {

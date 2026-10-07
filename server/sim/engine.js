@@ -27,7 +27,7 @@ function hashUnit(text) { let h = 2166136261; for (const ch of text) { h ^= ch.c
 export function createSimulation({ store, provider, handleMatchChat, invoke = null, presence = null, idFactory = null, now = () => new Date().toISOString(), clock = Date.now, population, feed: customFeed = null, config = {} }) {
   // Each match gets up to `maxCrowd` bots present (hundreds for a big live match). Every bot has their own random timer, and the
   // room's total chat speed (messages a minute, at most liveCap live / preCap before kickoff) is shared out among them.
-  const settings = { maxCrowd: 600, crowdExponent: 0.8, liveCap: 60, preCap: 40, rateExponent: 0.9, density: 1, minGapMs: 20_000, burstFactor: 2.5, betLiveCap: 6, betPreCap: 1.2, pickShare: 0.35, maxBetsPerUserPerEvent: 2, users: 2000, seed: 1, maxSquads: 8, squadRateBoost: 1, perTickCap: 150, betsPerTickCap: 3, repeatWindowMs: 90_000, burstMs: 75_000, ...config };
+  const settings = { maxCrowd: 600, crowdExponent: 0.8, liveCap: 60, preCap: 40, rateExponent: 0.9, density: 1, minGapMs: 20_000, burstFactor: 2.5, warmBacklog: 220, warmSpanMs: 120 * 60_000, warmRoomsPerTick: 3, betLiveCap: 6, betPreCap: 1.2, pickShare: 0.35, maxBetsPerUserPerEvent: 2, users: 2000, seed: 1, maxSquads: 8, squadRateBoost: 1, perTickCap: 150, betsPerTickCap: 3, repeatWindowMs: 90_000, burstMs: 75_000, ...config };
   const rng = mulberry32(settings.seed);
   const people = population || generatePopulation({ count: settings.users, seed: settings.seed });
   const memory = new Map();
@@ -173,18 +173,22 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
     return { ...line, body: prefix + line.body, translations: { en: prefix + line.translations.en, am: prefix + line.translations.am } };
   };
 
-  // A chat opened for the first time already has a conversation behind it: a believable backlog, backdated over the last few minutes.
-  async function warmUp(event, state, pool, perMinute) {
-    if ((await store.listMatchChat(event.id, { after: 0, limit: 15 })).length >= 15) return; // a persistent store already has history
-    const count = Math.min(60, Math.max(12, Math.round(perMinute * 3)));
-    const span = 3 * 60_000; const endMs = Date.parse(now());
+  // A chat opened for the first time already has a conversation behind it: a couple of hundred messages from different people,
+  // backdated over the last couple of hours with natural clusters and gaps, so the page looks lived-in straight away.
+  async function warmUp(event, state, pool) {
+    const existing = (await store.listMatchChat(event.id, { after: 0, limit: 60 })).length;
+    if (existing >= 60) return; // a persistent store already has plenty of history
+    const count = settings.warmBacklog - existing;
+    const endMs = Date.parse(now()) - 20_000;
     const crowd = crowdFor(event, endMs, settings);
-    for (let i = 0; i < count; i += 1) {
+    const offsets = Array.from({ length: count }, () => rng() ** 1.4).sort((a, b) => a - b); // a little denser towards now
+    const ensured = new Set();
+    for (const offset of offsets) {
       const speaker = pool[Math.floor(rng() * pool.length)];
       const line = chooseLine(situationFor(event, state, crowd), speaker, contextFor(event, speaker), state);
       if (!line) continue;
-      await store.ensureSyntheticUser?.({ id: speaker.id, name: speaker.name, persona: speaker.persona });
-      await store.createMatchChatMessage({ id: idFactory('chat'), eventId: event.id, userId: speaker.id, body: line.body, kind: 'user', translations: line.translations, createdAt: new Date(endMs - span + (span / count) * i + rng() * (span / count)).toISOString() });
+      if (!ensured.has(speaker.id)) { ensured.add(speaker.id); await store.ensureSyntheticUser?.({ id: speaker.id, name: speaker.name, persona: speaker.persona }); }
+      await store.createMatchChatMessage({ id: idFactory('chat'), eventId: event.id, userId: speaker.id, body: line.body, kind: 'user', translations: line.translations, createdAt: new Date(endMs - settings.warmSpanMs * (1 - offset)).toISOString() });
       state.recent = [...state.recent.slice(-59), line.base];
       chatStats.messages += 1;
     }
@@ -244,7 +248,7 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
     const perMinute = messagesPerMinute(crowd, event.status, settings) * settings.density * burst;
     const room = joinRoom(state, pool, perMinute);
     presence?.set(event.id, crowd.present > 0 ? room.next.size : 0);
-    if (crowd.present > 0 && perMinute > 0.01 && idFactory && !warmed.has(event.id)) { warmed.add(event.id); await warmUp(event, state, pool, perMinute); }
+    if (crowd.present > 0 && perMinute > 0.01 && idFactory && !warmed.has(event.id) && budget.warm > 0) { warmed.add(event.id); budget.warm -= 1; await warmUp(event, state, pool); }
     if (perMinute > 0.01 && crowd.present > 0) {
       for (const [id, dueAt] of room.next) {
         if (dueAt > clock()) continue;
@@ -331,7 +335,7 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
     async seed() { for (const person of people) await store.ensureSyntheticUser?.({ id: person.id, name: person.name, persona: person.persona }); return people.length; },
     async tick(dtSeconds = 2) {
       const events = await provider.getEvents();
-      const budget = { left: settings.perTickCap, bets: settings.betsPerTickCap };
+      const budget = { left: settings.perTickCap, bets: settings.betsPerTickCap, warm: settings.warmRoomsPerTick };
       const posted = [];
       // Start from a different match each tick so a busy one cannot use up the whole message budget every time.
       const order = events.length ? [...events.slice(rotation % events.length), ...events.slice(0, rotation % events.length)] : [];

@@ -118,14 +118,17 @@ test('a chat opened for the first time already has a backlog of conversation, on
   await sim.seed();
   wall += 2000; await sim.tick(2);
   const backlog = await store.listMatchChat('derby', { limit: 100 });
-  assert.ok(backlog.length >= 30, `only ${backlog.length} messages waiting`);
-  const times = backlog.map((message) => Date.parse(message.createdAt));
-  assert.ok(Math.max(...times) - Math.min(...times) > 120_000, 'the backlog spans minutes, not a single moment');
-  assert.ok(backlog.every((message) => message.translations?.en && message.translations?.am));
+  assert.ok(backlog.length >= 50, `only ${backlog.length} messages in the latest page`);
+  const all = await store.listMatchChat('derby', { limit: 400 });
+  assert.ok(all.length >= 200, `only ${all.length} messages in the backlog`);
+  const times = all.map((message) => Date.parse(message.createdAt));
+  assert.ok(Math.max(...times) - Math.min(...times) > 60 * 60_000, 'the backlog spans the last couple of hours, not a single moment');
+  assert.ok(new Set(all.map((message) => message.userId)).size >= 80, 'many different people'); 
+  assert.ok(all.every((message) => message.translations?.en && message.translations?.am));
   const before = (await store.listMatchChat('derby', { limit: 200 })).length;
   for (let i = 0; i < 5; i += 1) { wall += 2000; await sim.tick(2); }
   const second = make();
   wall += 2000; await second.tick(2); // a restart on a store that already has history adds no second backlog
   const after = (await store.listMatchChat('derby', { limit: 400 })).length;
-  assert.ok(after - before < 40, `${after - before} messages appeared instead of a few`);
+  assert.ok(after - before < 60, `${after - before} messages appeared instead of a few`);
 });
