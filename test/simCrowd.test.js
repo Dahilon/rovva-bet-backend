@@ -26,7 +26,7 @@ test('a big live match has hundreds of people present, and hundreds of different
   const chatters = new Set(posted.map((message) => message.userId));
   assert.ok(chatters.size >= 200, `only ${chatters.size} different people chatted`);
   const perMinute = posted.length / 10;
-  assert.ok(perMinute >= 20 && perMinute <= 120, `${perMinute} messages a minute`);
+  assert.ok(perMinute >= 40 && perMinute <= 220, `${perMinute} messages a minute`);
   assert.ok((await store.listMatchChat('derby', { limit: 50 })).length > 0);
 });
 

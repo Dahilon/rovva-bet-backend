@@ -27,7 +27,7 @@ function hashUnit(text) { let h = 2166136261; for (const ch of text) { h ^= ch.c
 export function createSimulation({ store, provider, handleMatchChat, invoke = null, presence = null, now = () => new Date().toISOString(), clock = Date.now, population, feed: customFeed = null, config = {} }) {
   // Each match gets up to `maxCrowd` bots present (hundreds for a big live match). Every bot has their own random timer, and the
   // room's total chat speed (messages a minute, at most liveCap live / preCap before kickoff) is shared out among them.
-  const settings = { maxCrowd: 600, crowdExponent: 0.8, liveCap: 60, preCap: 40, rateExponent: 0.9, density: 1, minGapMs: 20_000, burstFactor: 2.5, betLiveCap: 6, betPreCap: 1.2, pickShare: 0.35, maxBetsPerUserPerEvent: 2, users: 2000, seed: 1, maxSquads: 8, squadRateBoost: 1, perTickCap: 150, betsPerTickCap: 3, repeatWindowMs: 90_000, burstMs: 75_000, ...config };
+  const settings = { maxCrowd: 600, crowdExponent: 0.8, liveCap: 120, preCap: 100, rateExponent: 0.9, density: 1, minGapMs: 20_000, burstFactor: 2.5, betLiveCap: 6, betPreCap: 1.2, pickShare: 0.35, maxBetsPerUserPerEvent: 2, users: 2000, seed: 1, maxSquads: 8, squadRateBoost: 1, perTickCap: 150, betsPerTickCap: 3, repeatWindowMs: 90_000, burstMs: 75_000, ...config };
   const rng = mulberry32(settings.seed);
   const people = population || generatePopulation({ count: settings.users, seed: settings.seed });
   const memory = new Map();

@@ -30,7 +30,7 @@ function setup() {
   // The chat rate limiter follows the same virtual clock as the simulation, so fast-forwarding behaves like real waiting.
   const handler = createRovvaRequestHandler({ store, chatClock: () => wall });
   const invoke = createInvoker(handler);
-  const sim = createSimulation({ ...handler.context, invoke, clock: () => wall, config: { seed: 9, users: 150, betLiveCap: 0.0001, betPreCap: 0.0001, squadRateBoost: 0.0001, perTickCap: 12 } });
+  const sim = createSimulation({ ...handler.context, invoke, clock: () => wall, config: { seed: 9, users: 150, liveCap: 12, preCap: 10, betLiveCap: 0.0001, betPreCap: 0.0001, squadRateBoost: 0.0001, perTickCap: 12 } });
   const run = async (seconds) => { for (let t = 0; t < seconds; t += 2) { wall += 2000; await sim.tick(2); } };
   return { store, invoke, sim, run, advance: (ms) => { wall += ms; } };
 }
