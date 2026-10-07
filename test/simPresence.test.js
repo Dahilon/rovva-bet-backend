@@ -21,6 +21,6 @@ test('the number of people in a match chat drifts up and down slowly instead of 
     assert.ok(series, 'some match has a real crowd');
     assert.ok(Math.max(...series) - Math.min(...series) >= Math.round(Math.max(...series) * 0.2), `crowd barely moved: ${Math.min(...series)}-${Math.max(...series)}`);
     const steps = series.slice(1).map((n, i) => Math.abs(n - series[i]));
-    assert.ok(Math.max(...steps) <= Math.ceil(Math.max(...series) * 0.06), `crowd jumped by ${Math.max(...steps)} in 5 s`);
+    assert.ok(Math.max(...steps) <= Math.ceil(Math.max(...series) * 0.08), `crowd jumped by ${Math.max(...steps)} in 5 s`);
   } finally { if (previous === undefined) delete process.env.ROVVA_SIMULATION; else process.env.ROVVA_SIMULATION = previous; }
 });

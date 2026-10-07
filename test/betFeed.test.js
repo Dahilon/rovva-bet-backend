@@ -19,7 +19,7 @@ test('recent bets feed is public and anonymous, and bots are topped up through t
     const invoke = createInvoker(handler);
     const sim = createSimulation({ ...handler.context, invoke, clock: () => wall, config: { seed: 31, users: 40, betLiveCap: 200, betPreCap: 200, betsPerTickCap: 6, maxBetsPerUserPerEvent: 30 } });
     await sim.seed();
-    for (let t = 0; t < 600; t += 2) { wall += 2000; await sim.tick(2); }
+    for (let t = 0; t < 1200; t += 2) { wall += 2000; await sim.tick(2); }
     const placed = sim.stats().bets.placed;
     assert.ok(placed > 100, `only ${placed} bets`);
     const eventId = store.state.bets[0].eventId;

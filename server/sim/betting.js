@@ -60,7 +60,7 @@ export function createBettor({ invoke, rng, startingBalance = 1000, staleShare =
     if (!outcome) return null;
     let balance = balances.get(person.id) ?? startingBalance;
     // A bot that has run low is given more fake money (a normal ledger credit), so a busy demo does not go quiet.
-    if (balance < 50 && topUp) {
+    if (balance < 200 && topUp) {
       const funded = await topUp(person.id);
       if (Number.isFinite(funded)) { balance = funded; balances.set(person.id, funded); }
     }

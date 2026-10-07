@@ -65,12 +65,21 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
     return 1 + 0.22 * Math.sin(minutes / 9 * Math.PI * 2 + phase(1)) + 0.09 * Math.sin(minutes / 3.5 * Math.PI * 2 + phase(2)) + 0.04 * Math.sin(minutes / 1.3 * Math.PI * 2 + phase(3));
   }
 
+  // Second-by-second wobble on top of the slow waves, like a live viewer count: a random walk that is pulled back toward zero.
+  const jitters = new Map();
+  function jitterFor(eventId) {
+    const next = Math.max(-0.07, Math.min(0.07, (jitters.get(eventId) || 0) * 0.93 + (rng() - 0.5) * 0.03));
+    jitters.set(eventId, next);
+    return next;
+  }
+
   function poolFor(event, present) {
     const cached = pools.get(event.id);
-    if (cached && cached.present === present && clock() - cached.at < 60_000) return cached.people;
-    const ranked = people.map((person) => ({ person, key: (supports(person.persona.team, event.home) || supports(person.persona.team, event.away) ? 0 : 1) + hashUnit(`${event.id}|${person.id}`) }));
-    const chosen = ranked.sort((a, b) => a.key - b.key).slice(0, present).map((entry) => entry.person);
-    pools.set(event.id, { present, people: chosen, at: clock() });
+    if (cached && cached.present === present) return cached.people;
+    // The ranking of who would be in this room is fixed per match (club fans first); the head-count only decides how far down it we go.
+    const ranking = cached?.ranking || people.map((person) => ({ person, key: (supports(person.persona.team, event.home) || supports(person.persona.team, event.away) ? 0 : 1) + hashUnit(`${event.id}|${person.id}`) })).sort((a, b) => a.key - b.key).map((entry) => entry.person);
+    const chosen = ranking.slice(0, present);
+    pools.set(event.id, { present, people: chosen, ranking });
     return chosen;
   }
 
@@ -267,7 +276,7 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
     eventIndex.set(event.id, event);
     const crowd = crowdFor(event, nowMs, settings);
     // People come and go: the head-count drifts slowly around its base (a few percent per minute, never a jump), differently for every match.
-    if (crowd.present > 3) crowd.present = Math.max(2, Math.round(crowd.present * driftFor(event.id, nowMs)));
+    if (crowd.present > 3) crowd.present = Math.max(2, Math.round(crowd.present * (driftFor(event.id, nowMs) + jitterFor(event.id))));
     const matchEvents = feed.observe(event, clock());
     if (crowd.present <= 0 && !state.queue.length && !matchEvents.length) { state.room = null; return []; }
     if (crowd.present > 0) await watchReal(event, state);
