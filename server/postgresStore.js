@@ -265,6 +265,23 @@ export function createPostgresStore({ connectionString = process.env.DATABASE_UR
       const result = await query('SELECT COUNT(DISTINCT user_id)::int AS count FROM match_chat_messages WHERE event_id = $1 AND created_at >= $2', [eventId, sinceIso]);
       return result.rows[0].count;
     },
+    async recentEventBets(eventId, sinceIso, limit = 40) {
+      const result = await query(`SELECT id, outcome, stake_minor, accepted_at FROM (SELECT id, outcome, stake_minor, accepted_at FROM bets WHERE event_id = $1 AND COALESCE(market_type, 'MATCH_RESULT') = 'MATCH_RESULT' AND outcome IN ('home','draw','away') AND accepted_at > $2 ORDER BY accepted_at DESC LIMIT $3) recent ORDER BY accepted_at ASC`, [eventId, sinceIso, limit]);
+      return result.rows.map((row) => ({ id: row.id, outcome: row.outcome, stakeMinor: Number(row.stake_minor), at: new Date(row.accepted_at).toISOString() }));
+    },
+    async creditSyntheticWallet(userId, amountMinor, { id, createdAt = new Date().toISOString() } = {}) {
+      if (!(amountMinor > 0)) return null;
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        const wallet = (await client.query('SELECT w.id FROM wallets w JOIN users u ON u.id = w.user_id WHERE w.user_id = $1 AND u.is_synthetic FOR UPDATE OF w', [userId])).rows[0];
+        if (!wallet) { await client.query('ROLLBACK'); return null; }
+        const balance = Number((await client.query('UPDATE wallets SET balance_minor = balance_minor + $1 WHERE id = $2 RETURNING balance_minor', [amountMinor, wallet.id])).rows[0].balance_minor);
+        await client.query(`INSERT INTO ledger_entries (id,wallet_id,bet_id,type,amount_minor,balance_after_minor,created_at,description) VALUES ($1,$2,NULL,'adjustment_credit',$3,$4,$5,'Simulation top-up')`, [id || `credit-${userId}-${Date.now()}`, wallet.id, amountMinor, balance, createdAt]);
+        await client.query('COMMIT');
+        return balance;
+      } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
+    },
     async ensureSyntheticUser({ id, name, persona = null }) {
       await query('INSERT INTO users (id, name, created_at, is_synthetic, persona) VALUES ($1,$2,now(),true,$3) ON CONFLICT (id) DO NOTHING', [id, name, persona ? JSON.stringify(persona) : null]);
       await query(`INSERT INTO wallets (id, user_id, currency, balance_minor, opening_balance_minor) VALUES ($1,$2,'ETB',100000,100000) ON CONFLICT DO NOTHING`, [`wallet-${id}`, id]);

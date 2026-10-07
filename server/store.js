@@ -201,6 +201,23 @@ export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE 
     matchChatActiveCount(eventId, sinceIso) {
       return new Set(state.matchChatMessages.filter((message) => message.eventId === eventId && message.createdAt >= sinceIso).map((message) => message.userId)).size;
     },
+    // Public, anonymous feed of recent match-result bets for the odds-chart reel: no user identity, only outcome and stake.
+    recentEventBets(eventId, sinceIso, limit = 40) {
+      return state.bets
+        .filter((bet) => bet.eventId === eventId && (bet.marketType || 'MATCH_RESULT') === 'MATCH_RESULT' && ['home', 'draw', 'away'].includes(bet.outcome) && String(bet.acceptedAt) > sinceIso)
+        .sort((a, b) => String(a.acceptedAt).localeCompare(String(b.acceptedAt)))
+        .slice(-limit)
+        .map((bet) => ({ id: bet.id, outcome: bet.outcome, stakeMinor: Number(bet.stakeMinor), at: new Date(bet.acceptedAt).toISOString() }));
+    },
+    // Keeps simulated bettors funded; a normal ledger credit so wallets still reconcile (opening balance + ledger = balance).
+    creditSyntheticWallet(userId, amountMinor, { id, createdAt = new Date().toISOString() } = {}) {
+      const target = state.wallets.find((wallet) => wallet.userId === userId && state.users.find((user) => user.id === userId)?.isSynthetic);
+      if (!target || !(amountMinor > 0)) return null;
+      target.balanceMinor += amountMinor;
+      state.ledger.unshift({ id: id || `credit-${userId}-${Date.now()}`, walletId: target.id, betId: null, type: 'adjustment_credit', amountMinor, balanceAfterMinor: target.balanceMinor, createdAt, description: 'Simulation top-up' });
+      save();
+      return target.balanceMinor;
+    },
     // Simulated users for demos and load tests. Real wallets and bets treat them like any other user.
     ensureSyntheticUser({ id, name, persona = null }) {
       let user = state.users.find((item) => item.id === id);

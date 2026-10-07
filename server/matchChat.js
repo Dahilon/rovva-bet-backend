@@ -50,6 +50,16 @@ export function createMatchChat({ store, idFactory, now, provider, authRequired 
       for (const id of ids) previews[id] = { messages: (await store.listMatchChat(id, { after: 0, limit })).map((message) => localize(message, lang)), chatting: await chattingNow(id, since) };
       return { status: 200, body: { previews } };
     }
+    // GET /api/events/:id/bets/recent?since=<iso>&limit=40 -> anonymous recent bets (outcome + stake only) for the chart reel; public and read-only
+    if (parts[0] === 'api' && parts[1] === 'events' && parts[2] && parts[3] === 'bets' && parts[4] === 'recent' && parts.length === 5 && req.method === 'GET') {
+      if (!store.recentEventBets) return { status: 200, body: { bets: [], cursor: null } };
+      const floor = new Date(Date.parse(now()) - 5 * 60_000).toISOString();
+      const asked = Date.parse(url.searchParams.get('since') || '');
+      const since = Number.isFinite(asked) && new Date(asked).toISOString() > floor ? new Date(asked).toISOString() : floor;
+      const limit = Math.min(60, Math.max(1, Number.parseInt(url.searchParams.get('limit') || '40', 10) || 40));
+      const bets = (await store.recentEventBets(decodeURIComponent(parts[2]), since, limit)).map((bet) => ({ id: bet.id, outcome: bet.outcome, stake: Math.round(bet.stakeMinor / 100), at: bet.at }));
+      return { status: 200, body: { bets, cursor: bets.length ? bets.at(-1).at : since } };
+    }
     const isTyping = parts[0] === 'api' && parts[1] === 'events' && parts[2] && parts[3] === 'chat' && parts[4] === 'typing' && parts.length === 5;
     if (!isTyping && !(parts[0] === 'api' && parts[1] === 'events' && parts[2] && parts[3] === 'chat' && parts.length === 4)) return null;
     const eventId = decodeURIComponent(parts[2]);

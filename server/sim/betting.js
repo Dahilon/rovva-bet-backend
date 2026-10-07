@@ -39,7 +39,7 @@ export function chooseStake(balance, persona, rng) {
   return Math.min(Math.floor(balance), 500, Math.max(5, Math.round(raw / 5) * 5));
 }
 
-export function createBettor({ invoke, rng, startingBalance = 1000, staleShare = 0.08 }) {
+export function createBettor({ invoke, rng, startingBalance = 1000, staleShare = 0.08, topUp = null }) {
   const stats = { placed: 0, rejected: 0, failed: 0, staked: 0, reasons: {} };
   const balances = new Map();
   const lastBets = new Map(); // userId -> their latest accepted bet, so they can share it with a squad
@@ -58,7 +58,12 @@ export function createBettor({ invoke, rng, startingBalance = 1000, staleShare =
   async function place(event, person) {
     const outcome = chooseOutcome(event, person.persona, rng);
     if (!outcome) return null;
-    const balance = balances.get(person.id) ?? startingBalance;
+    let balance = balances.get(person.id) ?? startingBalance;
+    // A bot that has run low is given more fake money (a normal ledger credit), so a busy demo does not go quiet.
+    if (balance < 50 && topUp) {
+      const funded = await topUp(person.id);
+      if (Number.isFinite(funded)) { balance = funded; balances.set(person.id, funded); }
+    }
     const stake = chooseStake(balance, person.persona, rng);
     if (!stake) return null;
     const seen = Number(event.odds[outcome]);

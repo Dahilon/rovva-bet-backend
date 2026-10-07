@@ -86,6 +86,17 @@ test('PostgreSQL end to end: simulated bets reconcile in the database and purge 
     assert.equal((await pool.query(`SELECT count(*)::int AS n FROM squad_posts p WHERE p.bet_id IS NOT NULL AND p.user_id LIKE 'sim-%' AND NOT EXISTS (SELECT 1 FROM bets b WHERE b.id = p.bet_id AND b.user_id = p.user_id)`)).rows[0].n, 0, 'shares link to the poster\'s own bets');
     const newer = await store.listSquadPosts('demo-squad', { after: squadPosts[0].seq });
     assert.ok(newer.every((post) => post.seq > squadPosts[0].seq) && newer.length >= squadPosts.length - 1);
+    // Public reel feed: anonymous, oldest first, cursor-limited; and a wallet top-up is an ordinary ledger credit.
+    const eventId = (await pool.query('SELECT event_id FROM bets b JOIN users u ON u.id = b.user_id WHERE u.is_synthetic LIMIT 1')).rows[0].event_id;
+    const feed = (await createInvoker(handler)('GET', `/api/events/${eventId}/bets/recent?limit=5`, {})).body;
+    assert.ok(feed.bets.length > 0 && feed.bets.length <= 5, 'feed returns recent bets');
+    assert.deepEqual(Object.keys(feed.bets[0]).sort(), ['at', 'id', 'outcome', 'stake']);
+    assert.ok(feed.bets.every((bet, index) => index === 0 || feed.bets[index - 1].at <= bet.at));
+    assert.equal((await store.recentEventBets(eventId, new Date(Date.now() + 60_000).toISOString(), 5)).length, 0);
+    const richer = (await pool.query(`SELECT w.user_id, w.balance_minor FROM wallets w JOIN users u ON u.id = w.user_id WHERE u.is_synthetic LIMIT 1`)).rows[0];
+    assert.equal(await store.creditSyntheticWallet(richer.user_id, 50_000, { id: `topup-${richer.user_id}-${Date.now()}` }), Number(richer.balance_minor) + 50_000);
+    assert.equal(await store.creditSyntheticWallet('demo-user', 50_000), null, 'only simulated wallets can be topped up');
+    assert.equal((await pool.query(`SELECT count(*)::int AS n FROM wallets w JOIN users u ON u.id = w.user_id WHERE u.is_synthetic AND w.opening_balance_minor + coalesce((SELECT sum(amount_minor) FROM ledger_entries l WHERE l.wallet_id = w.id), 0) <> w.balance_minor`)).rows[0].n, 0, 'still reconciles after a top-up');
     const removed = await store.purgeSyntheticUsers();
     assert.equal(removed.bets, bets.placed);
     assert.equal((await pool.query('SELECT count(*)::int AS n FROM users WHERE is_synthetic')).rows[0].n, 0);
