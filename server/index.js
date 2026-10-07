@@ -109,7 +109,7 @@ export function createRovvaRequestHandler(options = {}) {
   const idFactory = (prefix) => `${prefix}-${randomUUID()}`;
   const now = replay?.now || (() => new Date().toISOString());
   // Replay runs on a clock that moves 60x faster than real time, so "recently active" must stretch with it.
-  const handleMatchChat = createMatchChat({ store, idFactory, now, provider, activeWindowMs: replay ? 60 * 10 * 60_000 : undefined });
+  const handleMatchChat = createMatchChat({ store, idFactory, now, provider, activeWindowMs: replay ? 60 * 10 * 60_000 : undefined, clock: options.chatClock });
   const route = async (req, res) => {
     if (req.method === 'OPTIONS') return json(res, 204, {});
       const url = new URL(req.url, 'http://127.0.0.1');

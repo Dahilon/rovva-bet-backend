@@ -7,6 +7,7 @@ import { EMOJI_TAILS, KNOWN_SLOTS, PHRASES, slotsOf } from './phrases.js';
 import { BET_WEIGHT, betsPerMinute, createBettor } from './betting.js';
 import { AMHARIC, ENGLISH } from './translations.js';
 import { SIM_INTERNAL } from './trust.js';
+import { classifyMessage } from './replies.js';
 
 const SHORT_NAMES = {
   'manchester city': 'City', 'manchester united': 'United', 'tottenham hotspur': 'Spurs', 'brighton and hove albion': 'Brighton', 'nottingham forest': 'Forest',
@@ -38,7 +39,7 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
   const chatStats = { messages: 0, squadMessages: 0 };
   const eventIndex = new Map(); // latest view of each event, so squad shares can name teams
 
-  const mem = (id) => { if (!memory.has(id)) memory.set(id, { bets: new Map(), init: false, status: null, score: null, minute: null, pct: null, pctAt: 0, burstUntil: 0, queue: [], recent: [], lastSpoke: new Map(), seenCards: 0 }); return memory.get(id); };
+  const mem = (id) => { if (!memory.has(id)) memory.set(id, { realCursor: null, repliedAt: new Map(), bets: new Map(), init: false, status: null, score: null, minute: null, pct: null, pctAt: 0, burstUntil: 0, queue: [], recent: [], lastSpoke: new Map(), seenCards: 0 }); return memory.get(id); };
 
   function poolFor(event, present) {
     const cached = pools.get(event.id);
@@ -50,9 +51,9 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
   }
 
   // Supporters of either club are the ones who react loudest to goals and results.
-  function pickSpeaker(event, state, pool, favourFans = false) {
+  function pickSpeaker(event, state, pool, favourFans = false, windowMs = settings.repeatWindowMs) {
     const nowMs = clock();
-    const eligible = pool.filter((person) => nowMs - (state.lastSpoke.get(person.id) || 0) > settings.repeatWindowMs);
+    const eligible = pool.filter((person) => nowMs - (state.lastSpoke.get(person.id) || 0) > windowMs);
     const fan = (person) => supports(person.persona.team, event.home) || supports(person.persona.team, event.away);
     return eligible.length ? weightedPick(rng, eligible.map((person) => [person, person.persona.rate * (favourFans && fan(person) ? 5 : 1)])) : null;
   }
@@ -157,12 +158,38 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
     return weightedPick(rng, [['pre_far', 60], ['question', 15], ['lean', 10], ['react', 15]]);
   }
 
+  // "@Name " in front of a reply, in every language version, as long as it still fits the message limit.
+  const addressTo = (line, name) => {
+    const prefix = `@${String(name || '').trim().slice(0, 24)} `;
+    if (prefix.length < 3 || [line.body, line.translations.en, line.translations.am].some((text) => prefix.length + text.length > 240)) return line;
+    return { ...line, body: prefix + line.body, translations: { en: prefix + line.translations.en, am: prefix + line.translations.am } };
+  };
+
+  // When a real person writes in a match chat, one or two simulated users answer a few seconds later.
+  async function watchReal(event, state) {
+    if (state.realCursor === null) { // do not answer history that was there before we started watching
+      state.realCursor = (await store.listMatchChat(event.id, { after: 0, limit: 1 })).at(-1)?.seq ?? 0;
+      return;
+    }
+    const page = await store.listMatchChat(event.id, { after: state.realCursor, limit: 20 });
+    for (const message of page) {
+      state.realCursor = Math.max(state.realCursor, message.seq);
+      if (/^sim-\d+/.test(message.userId)) continue;
+      if (clock() - (state.repliedAt.get(message.userId) || 0) < 20_000) continue;
+      state.repliedAt.set(message.userId, clock());
+      const info = classifyMessage(message.body, event, shortName);
+      const replies = rng() < 0.55 ? 2 : 1;
+      for (let i = 0; i < replies; i += 1) state.queue.push({ kind: 'reply', info, mention: message.name, notBefore: clock() + 3_000 + rng() * 9_000 + i * 4_000 });
+    }
+  }
+
   async function tickEvent(event, dtSeconds, budget) {
     const nowMs = Date.parse(now());
     const state = mem(event.id);
     eventIndex.set(event.id, event);
     for (const trigger of detect(event, state, clock())) schedule(state, trigger);
     const crowd = crowdFor(event, nowMs, settings);
+    if (crowd.present > 0) await watchReal(event, state);
     if (crowd.present <= 0 && !state.queue.length) return [];
     const pool = poolFor(event, Math.max(crowd.present, 1));
     const posted = [];
@@ -171,13 +198,17 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
     state.queue = state.queue.filter((item) => item.notBefore > clock());
     for (const item of due) {
       if (budget.left <= 0) { state.queue.push(item); continue; }
-      const speaker = pickSpeaker(event, state, pool, ['goal', 'fulltime', 'red_card'].includes(item.kind)); if (!speaker) continue;
+      // A person who writes in the chat should never be ignored, so replies use a short cool-down and fall back to anyone available.
+      const isReply = item.kind === 'reply';
+      const speaker = (isReply ? pickSpeaker(event, state, pool, true, 15_000) || pickSpeaker(event, state, pool, true, 0) : pickSpeaker(event, state, pool, ['goal', 'fulltime', 'red_card'].includes(item.kind))); if (!speaker) continue;
       let situation = item.kind; let extra = {};
       if (item.kind === 'goal') { const reaction = sideReaction(speaker, event, item.side); situation = reaction === 'win' ? 'goal_cheer' : reaction === 'loss' ? 'goal_groan' : 'goal_neutral'; extra = { side: item.side, values: { player: item.player } }; }
       else if (item.kind === 'fulltime') { const reaction = sideReaction(speaker, event, item.winnerSide); situation = !item.winnerSide ? 'fulltime_draw' : reaction === 'win' ? 'fulltime_win' : reaction === 'loss' ? 'fulltime_loss' : 'fulltime_neutral'; extra = { side: item.winnerSide || undefined }; }
       else if (item.kind === 'swing') extra = { side: 'home', values: { from: String(item.from), to: String(item.to) } };
-      const line = chooseLine(situation, speaker, contextFor(event, speaker, extra), state);
+      else if (item.kind === 'reply') { situation = item.info.kind === 'greeting' ? 'reply_greeting' : item.info.kind === 'question' ? weightedPick(rng, [['lean', 60], ['react', 25], ['idle_live', 15]]) : 'react'; extra = { side: item.info.team || undefined }; }
+      let line = chooseLine(situation, speaker, contextFor(event, speaker, extra), state);
       if (!line) continue;
+      if (item.kind === 'reply') line = addressTo(line, item.mention);
       const message = await post(event, state, speaker, line, situation);
       if (message) { posted.push(message); budget.left -= 1; }
     }

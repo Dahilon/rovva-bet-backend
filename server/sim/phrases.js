@@ -221,6 +221,15 @@ export const PHRASES = {
     ['{stake} ብር {team} ላይ ተወራረድኩ', 'geez', ['arada_fan', 'degen', 'banter']],
     ['Ene {team} lay negn: {stake} birr, {odds}x', 'latin', ['arada_fan', 'degen', 'banter']],
   ],
+  reply_greeting: [
+    ['Welcome! Who are you backing today?', 'en'],
+    ['Hey, good to see you here 👋', 'en'],
+    ['Welcome to the chat, {home} or {away}?', 'en', ['banter', 'lurker', 'analyst', 'newbie']],
+    ['Selam! Endet nachu?', 'latin', ['arada_fan', 'banter', 'degen']],
+    ['Selam, des yilal! Man yashenfal?', 'latin', ['arada_fan', 'banter', 'degen']],
+    ['ሰላም! እንኳን ደህና መጡ', 'geez'],
+    ['ሰላም! ዛሬ ማንን ትደግፋላችሁ?', 'geez', ['arada_fan', 'banter', 'lurker']],
+  ],
   squad_chat: [
     ['Who is in for the weekend slate?', 'en'],
     ['Anyone else tailing {team} this week?', 'en', ['analyst', 'sharp', 'banter', 'degen']],

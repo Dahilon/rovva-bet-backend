@@ -168,7 +168,12 @@ export const AMHARIC = {
   "Arada tip: do not chase losses": "አራዳ ምክር፦ የተሸነፍከውን ለመመለስ አትጣደፍ",
   "Arada tip: smaller stakes, longer game": "አራዳ ምክር፦ ትንሽ ብር፣ ረጅም ጨዋታ",
   "Check the price before you bet, it moves fast": "ከመወራረድህ በፊት ዋጋውን ተመልከት፣ በፍጥነት ይቀየራል",
-  "Do not bet with your heart, bet with the price": "በልብህ አትወራረድ፣ በዋጋው ተወራረድ"
+  "Do not bet with your heart, bet with the price": "በልብህ አትወራረድ፣ በዋጋው ተወራረድ",
+  "Welcome! Who are you backing today?": "እንኳን ደህና መጡ! ዛሬ ማንን ትደግፋላችሁ?",
+  "Hey, good to see you here 👋": "ሰላም፣ እዚህ በማየትዎ ደስ ብሎኛል 👋",
+  "Welcome to the chat, {home} or {away}?": "ወደ ውይይቱ እንኳን ደህና መጡ፣ {home} ወይስ {away}?",
+  "Selam! Endet nachu?": "ሰላም! እንዴት ናችሁ?",
+  "Selam, des yilal! Man yashenfal?": "ሰላም፣ ደስ ይላል! ማን ያሸንፋል?"
 };
 
 export const ENGLISH = {
@@ -206,5 +211,7 @@ export const ENGLISH = {
   "{stake} ብር {team} ላይ ተወራረድኩ": "I bet {stake} birr on {team}",
   "ሰላም ለሁላችሁ! ዛሬ ማን ያሸንፋል? ምርጫችሁን ንገሩኝ": "Hello everyone! Who wins today? Tell me your picks",
   "መልካም እድል ለሁላችሁ!": "Good luck to you all!",
-  "የዛሬ ምርጫዬ {team} ነው — {odds}x": "My pick today is {team} — {odds}x"
+  "የዛሬ ምርጫዬ {team} ነው — {odds}x": "My pick today is {team} — {odds}x",
+  "ሰላም! እንኳን ደህና መጡ": "Hello! Welcome",
+  "ሰላም! ዛሬ ማንን ትደግፋላችሁ?": "Hello! Who are you supporting today?"
 };
