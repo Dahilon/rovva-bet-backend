@@ -37,7 +37,8 @@ export function createMatchChat({ store, idFactory, now, provider, authRequired 
   };
   const activeSince = () => new Date(Date.parse(now()) - activeWindowMs).toISOString();
   // Who is "chatting": people who spoke recently, or everyone the simulation currently has in the room if that is more.
-  const chattingNow = async (eventId, since = activeSince()) => Math.max(await store.matchChatActiveCount(eventId, since), presence?.get(eventId) || 0);
+  // When the simulation owns the room its live head-count is the answer (it rises and falls); counting recent posters as well would pin it at the highest value.
+  const chattingNow = async (eventId, since = activeSince()) => (presence?.get(eventId) > 0 ? presence.get(eventId) : await store.matchChatActiveCount(eventId, since));
 
   return async function handleMatchChat({ req, url, parts, userId, isAuthenticated, readBody }) {
     // GET /api/chat/previews?eventIds=a,b,c&limit=12 -> the latest messages for several matches in one request (home featured card)
