@@ -175,9 +175,9 @@ export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE 
       const page = after > 0 ? all.filter((post) => post.seq > after).slice(0, limit) : all.slice(-limit);
       return page.map((post) => ({ ...post, name: state.users.find((user) => user.id === post.userId)?.name || 'Rovva player' }));
     },
-    createSquadPost({ id, squadId, userId, betId = null, body, createdAt }) {
+    createSquadPost({ id, squadId, userId, betId = null, body, translations = null, createdAt }) {
       const seq = state.squadPosts.reduce((max, post, index) => Math.max(max, post.seq ?? index + 1), 0) + 1;
-      const post = { id, seq, squadId, userId, betId, body, createdAt };
+      const post = { id, seq, squadId, userId, betId, body, translations, createdAt };
       state.squadPosts.push(post);
       save();
       return { ...post, name: state.users.find((user) => user.id === userId)?.name || 'Rovva player' };
@@ -188,9 +188,9 @@ export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE 
       const page = after > 0 ? all.filter((message) => message.seq > after).slice(0, limit) : all.slice(-limit);
       return page.map((message) => ({ ...message, name: message.authorName || state.users.find((user) => user.id === message.userId)?.name || 'Rovva player', synthetic: Boolean(state.users.find((user) => user.id === message.userId)?.isSynthetic) }));
     },
-    createMatchChatMessage({ id, eventId, userId, authorName = null, body, kind = 'user', betId = null, createdAt }) {
+    createMatchChatMessage({ id, eventId, userId, authorName = null, body, kind = 'user', betId = null, translations = null, createdAt }) {
       const seq = state.matchChatMessages.reduce((max, message) => Math.max(max, message.seq), 0) + 1;
-      const message = { seq, id, eventId, userId, authorName, body, kind, betId, createdAt };
+      const message = { seq, id, eventId, userId, authorName, body, kind, betId, translations, createdAt };
       state.matchChatMessages.push(message);
       // Keep the development file small: each match keeps its newest 500 messages.
       const forEvent = state.matchChatMessages.filter((item) => item.eventId === eventId);

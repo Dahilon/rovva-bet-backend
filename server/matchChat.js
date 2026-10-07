@@ -1,6 +1,9 @@
 // Match chat endpoints, kept out of index.js so the request handler only needs one hook.
 // GET  /api/events/:id/chat?after=<seq>&limit=<n>   public; only messages newer than `after` are returned
 // POST /api/events/:id/chat                          rate limited; optional betId must be the poster's own bet
+import { SIM_INTERNAL } from './sim/trust.js';
+import { languageFrom, localize, trustedTranslations } from './localize.js';
+
 export const MATCH_CHAT_LIMITS = { maxLength: 240, pageSize: 30, maxPageSize: 50, perMinute: 12, minGapMs: 1200, activeWindowMs: 10 * 60 * 1000, maxPreviewEvents: 8, maxPreviewMessages: 20 };
 
 const failure = (statusCode, message) => ({ status: statusCode, body: { error: message } });
@@ -30,7 +33,8 @@ export function createMatchChat({ store, idFactory, now, provider, authRequired 
       const limit = Math.min(MATCH_CHAT_LIMITS.maxPreviewMessages, Math.max(1, Number.parseInt(url.searchParams.get('limit') || '12', 10) || 12));
       const since = activeSince();
       const previews = {};
-      for (const id of ids) previews[id] = { messages: await store.listMatchChat(id, { after: 0, limit }), chatting: await store.matchChatActiveCount(id, since) };
+      const lang = languageFrom(url);
+      for (const id of ids) previews[id] = { messages: (await store.listMatchChat(id, { after: 0, limit })).map((message) => localize(message, lang)), chatting: await store.matchChatActiveCount(id, since) };
       return { status: 200, body: { previews } };
     }
     if (!(parts[0] === 'api' && parts[1] === 'events' && parts[2] && parts[3] === 'chat' && parts.length === 4)) return null;
@@ -39,7 +43,7 @@ export function createMatchChat({ store, idFactory, now, provider, authRequired 
     if (req.method === 'GET') {
       const after = Math.max(0, Number.parseInt(url.searchParams.get('after') || '0', 10) || 0);
       const limit = Math.min(MATCH_CHAT_LIMITS.maxPageSize, Math.max(1, Number.parseInt(url.searchParams.get('limit') || String(MATCH_CHAT_LIMITS.pageSize), 10) || MATCH_CHAT_LIMITS.pageSize));
-      const messages = await store.listMatchChat(eventId, { after, limit });
+      const messages = (await store.listMatchChat(eventId, { after, limit })).map((message) => localize(message, languageFrom(url)));
       return { status: 200, body: { messages, cursor: messages.length ? messages.at(-1).seq : after, chatting: await store.matchChatActiveCount(eventId, activeSince()) } };
     }
 
@@ -57,8 +61,8 @@ export function createMatchChat({ store, idFactory, now, provider, authRequired 
       if (!allowed(userId, clock())) return failure(429, 'You are sending messages too fast. Try again in a moment.');
       // Only the unauthenticated demo user may supply a display name; signed-in users always use their account name.
       const authorName = !isAuthenticated && body.displayName ? cleanChatBody(body.displayName).slice(0, 24) || null : null;
-      const message = await store.createMatchChatMessage({ id: idFactory('chat'), eventId, userId, authorName, body: text, kind: betId ? 'pick' : 'user', betId, createdAt: now() });
-      return { status: 201, body: { message } };
+      const message = await store.createMatchChatMessage({ id: idFactory('chat'), eventId, userId, authorName, body: text, kind: betId ? 'pick' : 'user', betId, translations: trustedTranslations(body.translations, req?.[SIM_INTERNAL] === true), createdAt: now() });
+      return { status: 201, body: { message: localize(message, languageFrom(url)) } };
     }
     return null;
   };

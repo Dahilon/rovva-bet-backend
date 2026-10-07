@@ -33,12 +33,13 @@ function mapSquad(row) {
   return { ...row, memberCount: row.memberCount != null ? Number(row.memberCount) : undefined };
 }
 
-export function createPostgresStore({ connectionString = process.env.DATABASE_URL, pool } = {}) {
+export function createPostgresStore({ connectionString = process.env.DATABASE_URL, pool, max = 10 } = {}) {
   if (!pool && !connectionString) throw new Error('DATABASE_URL is required for the PostgreSQL repository.');
-  const db = pool || new Pool({ connectionString, max: 10, application_name: 'rovva-bet-demo' });
+  const db = pool || new Pool({ connectionString, max, application_name: 'rovva-bet-demo' });
   const query = (text, values) => db.query(text, values);
   return {
     async close() { if (typeof db.end === 'function') await db.end(); },
+    poolStats() { return { total: db.totalCount ?? 0, idle: db.idleCount ?? 0, waiting: db.waitingCount ?? 0 }; },
     async saveMarketPriceHistory(points) {
       if (!points.length) return 0;
       const client = await db.connect();
@@ -119,6 +120,8 @@ export function createPostgresStore({ connectionString = process.env.DATABASE_UR
       const client = await db.connect();
       try {
         await client.query('BEGIN');
+        // Two first quotes for the same match must not race to create it; the second waits and then finds the row.
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`event:${event.id}`]);
         await client.query(`INSERT INTO events (id, provider, provider_event_id, competition_id, competition_name, home_team, away_team, scheduled_at, status, home_score, away_score, last_updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, home_score = EXCLUDED.home_score, away_score = EXCLUDED.away_score, last_updated_at = EXCLUDED.last_updated_at`, [event.id, event.provider || 'mock', event.providerEventId || `mock-${event.id}`, event.competitionId || null, event.league || null, event.home, event.away, event.scheduledAt || null, event.status || 'scheduled', event.score ? Number(event.score.split('–')[0]) : null, event.score ? Number(event.score.split('–')[1]) : null, new Date().toISOString()]);
         const marketId = quote.marketId || `market-${event.id}-result`;
         const marketType = quote.marketType || 'MATCH_RESULT';
@@ -142,8 +145,15 @@ export function createPostgresStore({ connectionString = process.env.DATABASE_UR
       const client = await db.connect();
       try {
         await client.query('BEGIN');
+        // Requests carrying the same idempotency key run one at a time, so a double tap gets the original bet back, not an error.
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`bet-key:${bet.idempotencyKey}`]);
         const existing = await client.query('SELECT id, user_id AS "userId", event_id AS "eventId", quote_id AS "quoteId", provider_bet_id AS "providerBetId", idempotency_key AS "idempotencyKey", outcome, market_id AS "marketId", selection_id AS "selectionId", market_type AS "marketType", period, line, selection_label AS "selectionLabel", odds, stake_minor, potential_return_minor, status, accepted_at, updated_at, settled_at, settlement_reason FROM bets WHERE idempotency_key = $1 AND user_id = $2 FOR UPDATE', [bet.idempotencyKey, bet.userId]);
-        if (existing.rows[0]) { await client.query('COMMIT'); return { duplicate: true, bet: mapBet(existing.rows[0]), ledgerEntry: null, balanceMinor: Number((await this.wallet(bet.userId)).balanceMinor) }; }
+        if (existing.rows[0]) {
+          // Read the balance on this transaction's own connection: asking the pool for another one while the pool is full of waiters would deadlock.
+          const current = await client.query('SELECT balance_minor FROM wallets WHERE user_id = $1', [bet.userId]);
+          await client.query('COMMIT');
+          return { duplicate: true, bet: mapBet(existing.rows[0]), ledgerEntry: null, balanceMinor: Number(current.rows[0]?.balance_minor) };
+        }
         const walletResult = await client.query('SELECT id, balance_minor FROM wallets WHERE user_id = $1 FOR UPDATE', [bet.userId]);
         const walletId = walletResult.rows[0]?.id;
         const balanceMinor = Number(walletResult.rows[0]?.balance_minor);
@@ -236,6 +246,25 @@ export function createPostgresStore({ connectionString = process.env.DATABASE_UR
       return this.squadMembership(squadId, userId);
     },
     async removeSquadMember(squadId, userId) { await query('DELETE FROM squad_members WHERE squad_id = $1 AND user_id = $2', [squadId, userId]); },
+    async listMatchChat(eventId, { after = 0, limit = 30 } = {}) {
+      const columns = `m.seq::int AS seq, m.id, m.event_id AS "eventId", m.user_id AS "userId", COALESCE(m.author_name, u.name) AS name, m.body, m.kind, m.bet_id AS "betId", m.translations, m.created_at AS "createdAt", u.is_synthetic AS synthetic`;
+      const result = after > 0
+        ? await query(`SELECT ${columns} FROM match_chat_messages m JOIN users u ON u.id = m.user_id WHERE m.event_id = $1 AND m.seq > $2 ORDER BY m.seq ASC LIMIT $3`, [eventId, after, limit])
+        : await query(`SELECT * FROM (SELECT ${columns} FROM match_chat_messages m JOIN users u ON u.id = m.user_id WHERE m.event_id = $1 ORDER BY m.seq DESC LIMIT $2) latest ORDER BY seq ASC`, [eventId, limit]);
+      return result.rows.map((row) => ({ ...row, createdAt: new Date(row.createdAt).toISOString() }));
+    },
+    async createMatchChatMessage({ id, eventId, userId, authorName = null, body, kind = 'user', betId = null, translations = null, createdAt }) {
+      const result = await query(`WITH inserted AS (
+          INSERT INTO match_chat_messages (id, event_id, user_id, author_name, body, kind, bet_id, translations, created_at)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *)
+        SELECT i.seq::int AS seq, i.id, i.event_id AS "eventId", i.user_id AS "userId", COALESCE(i.author_name, u.name) AS name, i.body, i.kind, i.bet_id AS "betId", i.translations, i.created_at AS "createdAt", u.is_synthetic AS synthetic
+        FROM inserted i JOIN users u ON u.id = i.user_id`, [id, eventId, userId, authorName, body, kind, betId, translations ? JSON.stringify(translations) : null, createdAt]);
+      return { ...result.rows[0], createdAt: new Date(result.rows[0].createdAt).toISOString() };
+    },
+    async matchChatActiveCount(eventId, sinceIso) {
+      const result = await query('SELECT COUNT(DISTINCT user_id)::int AS count FROM match_chat_messages WHERE event_id = $1 AND created_at >= $2', [eventId, sinceIso]);
+      return result.rows[0].count;
+    },
     async ensureSyntheticUser({ id, name, persona = null }) {
       await query('INSERT INTO users (id, name, created_at, is_synthetic, persona) VALUES ($1,$2,now(),true,$3) ON CONFLICT (id) DO NOTHING', [id, name, persona ? JSON.stringify(persona) : null]);
       await query(`INSERT INTO wallets (id, user_id, currency, balance_minor, opening_balance_minor) VALUES ($1,$2,'ETB',100000,100000) ON CONFLICT DO NOTHING`, [`wallet-${id}`, id]);
@@ -259,16 +288,16 @@ export function createPostgresStore({ connectionString = process.env.DATABASE_UR
       } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
     },
     async listSquadPosts(squadId, { after = 0, limit = 50 } = {}) {
-      const columns = `p.seq::int AS seq, p.id, p.squad_id AS "squadId", p.user_id AS "userId", u.name, p.bet_id AS "betId", p.body, p.created_at AS "createdAt"`;
+      const columns = `p.seq::int AS seq, p.id, p.squad_id AS "squadId", p.user_id AS "userId", u.name, p.bet_id AS "betId", p.body, p.translations, p.created_at AS "createdAt"`;
       const result = after > 0
         ? await query(`SELECT ${columns} FROM squad_posts p JOIN users u ON u.id = p.user_id WHERE p.squad_id = $1 AND p.seq > $2 ORDER BY p.seq ASC LIMIT $3`, [squadId, after, limit])
         : await query(`SELECT * FROM (SELECT ${columns} FROM squad_posts p JOIN users u ON u.id = p.user_id WHERE p.squad_id = $1 ORDER BY p.seq DESC LIMIT $2) latest ORDER BY seq ASC`, [squadId, limit]);
       return result.rows;
     },
-    async createSquadPost({ id, squadId, userId, betId = null, body, createdAt }) {
-      const result = await query(`INSERT INTO squad_posts (id, squad_id, user_id, bet_id, body, created_at)
-        VALUES ($1,$2,$3,$4,$5,$6)
-        RETURNING seq::int AS seq, id, squad_id AS "squadId", user_id AS "userId", bet_id AS "betId", body, created_at AS "createdAt"`, [id, squadId, userId, betId, body, createdAt]);
+    async createSquadPost({ id, squadId, userId, betId = null, body, translations = null, createdAt }) {
+      const result = await query(`INSERT INTO squad_posts (id, squad_id, user_id, bet_id, body, translations, created_at)
+        VALUES ($1,$2,$3,$4,$5,$6,$7)
+        RETURNING seq::int AS seq, id, squad_id AS "squadId", user_id AS "userId", bet_id AS "betId", body, translations, created_at AS "createdAt"`, [id, squadId, userId, betId, body, translations ? JSON.stringify(translations) : null, createdAt]);
       const user = await this.user(userId);
       return { ...result.rows[0], name: user?.name || 'Rovva player' };
     },

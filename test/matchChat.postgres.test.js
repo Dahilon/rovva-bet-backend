@@ -1,5 +1,5 @@
 // Runs only with ROVVA_TEST_DATABASE_URL pointing at a scratch database (never the development one):
-//   createdb rovva_chat_test && ROVVA_TEST_DATABASE_URL=postgres://... node --test test/matchChat.postgres.test.js
+//   createdb rovva_chat_test && ROVVA_TEST_DATABASE_URL=postgres://... npm run test:postgres   (the files share one database, so they run one after another)
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import pg from 'pg';
@@ -92,6 +92,30 @@ test('PostgreSQL end to end: simulated bets reconcile in the database and purge 
     assert.equal((await pool.query(`SELECT count(*)::int AS n FROM bets WHERE user_id LIKE 'sim-%'`)).rows[0].n, 0);
   } finally {
     if (previous === undefined) delete process.env.ROVVA_SIMULATION; else process.env.ROVVA_SIMULATION = previous;
+    await pool.end();
+  }
+});
+
+test('PostgreSQL stores both language versions of simulated messages, for match chat and squad chat', { skip: !url && 'set ROVVA_TEST_DATABASE_URL to run' }, async () => {
+  await migratePostgres({ connectionString: url });
+  const store = createPostgresStore({ connectionString: url });
+  const pool = new pg.Pool({ connectionString: url, max: 1 });
+  const stamp = Date.now();
+  const translations = { en: 'Goal goal goal!!', am: 'ጎል ጎል ጎል!!' };
+  try {
+    await store.ensureSyntheticUser({ id: `sim-7${String(stamp).slice(-6)}`, name: `lang_${stamp}`, persona: {} });
+    const userId = `sim-7${String(stamp).slice(-6)}`;
+    const posted = await store.createMatchChatMessage({ id: `lm-${stamp}`, eventId: `lang-test-${stamp}`, userId, body: 'Gol gol gol!!', translations, createdAt: new Date().toISOString() });
+    assert.deepEqual(posted.translations, translations);
+    assert.deepEqual((await store.listMatchChat(`lang-test-${stamp}`, { limit: 5 }))[0].translations, translations);
+    await store.addSquadMember('demo-squad', userId);
+    const squad = await store.createSquadPost({ id: `ls-${stamp}`, squadId: 'demo-squad', userId, body: 'Gol gol gol!!', translations, createdAt: new Date().toISOString() });
+    assert.deepEqual(squad.translations, translations);
+    assert.deepEqual((await store.listSquadPosts('demo-squad', { limit: 50 })).find((post) => post.id === `ls-${stamp}`).translations, translations);
+    const plain = await store.createMatchChatMessage({ id: `pm-${stamp}`, eventId: `lang-test-${stamp}`, userId, body: 'typed by a person', createdAt: new Date().toISOString() });
+    assert.equal(plain.translations, null);
+  } finally {
+    await store.purgeSyntheticUsers();
     await pool.end();
   }
 });

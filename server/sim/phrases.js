@@ -162,10 +162,10 @@ export const PHRASES = {
     ['Needs a goal soon or {team} will stall', 'en', ['analyst', 'banter', 'arada_fan']],
     ['Wow {team}, betam tiru', 'latin', ['arada_fan', 'banter', 'degen']],
     ['ኧረ ኳሱን አትጣሉ!', 'geez', ['arada_fan', 'degen', 'banter']],
-    ['Chewata betam yimeserital', 'latin', ['arada_fan', 'banter']],
+    ['Chewata betam kebad new', 'latin', ['arada_fan', 'banter']],
     ['የዛሬው ጨዋታ ከባድ ነው', 'geez', ['arada_fan', 'analyst', 'banter']],
     ['Odds are flat, the market thinks nothing is happening', 'en', ['sharp', 'analyst']],
-    ['Shega chewata, {team} lay des yilal', 'latin', ['arada_fan', 'banter']],
+    ['Shega chewata, {team} betam tiru new', 'latin', ['arada_fan', 'banter']],
   ],
   lean: [
     ['I am leaning {team} at {odds}x', 'en', ['analyst', 'sharp', 'degen', 'banter']],

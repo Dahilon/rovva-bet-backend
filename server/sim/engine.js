@@ -5,6 +5,8 @@ import { crowdFor, messagesPerMinute } from './importance.js';
 import { generatePopulation, mulberry32, weightedPick, pickOne } from './personas.js';
 import { EMOJI_TAILS, KNOWN_SLOTS, PHRASES, slotsOf } from './phrases.js';
 import { BET_WEIGHT, betsPerMinute, createBettor } from './betting.js';
+import { AMHARIC, ENGLISH } from './translations.js';
+import { SIM_INTERNAL } from './trust.js';
 
 const SHORT_NAMES = {
   'manchester city': 'City', 'manchester united': 'United', 'tottenham hotspur': 'Spurs', 'brighton and hove albion': 'Brighton', 'nottingham forest': 'Forest',
@@ -81,17 +83,22 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
     const [text] = pickOne(rng, pool.filter(([, lang]) => lang === language));
     const base = fill(text, context);
     const tail = rng() < 0.22 && base.length < 200 && !/\p{Extended_Pictographic}\s*$/u.test(base) ? pickOne(rng, EMOJI_TAILS[language]) : '';
-    return { body: `${base}${tail}`, base };
+    // Every line also exists in the other language, so the same message can be shown in the viewer's header language.
+    const counterpart = language === 'geez' ? ENGLISH[text] : AMHARIC[text];
+    const amharicContext = context.team === 'the draw' ? { ...context, team: 'አቻ' } : context; // a draw bet reads naturally in Amharic
+    const other = counterpart ? fill(counterpart, language === 'geez' ? context : amharicContext, text) : base;
+    const translations = language === 'geez' ? { en: `${other}${tail}`, am: `${base}${tail}` } : { en: `${base}${tail}`, am: `${other}${tail}` };
+    return { body: `${base}${tail}`, base, translations };
   }
-  function fill(text, context) {
-    const odds = /\bdraw\b/i.test(text) && context.oddsDraw ? context.oddsDraw : context.odds;
+  function fill(text, context, basis = text) {
+    const odds = /\bdraw\b/i.test(basis) && context.oddsDraw ? context.oddsDraw : context.odds;
     return text.replace(/\{(\w+)\}/g, (_, slot) => (slot === 'odds' ? odds : context[slot]) ?? '');
   }
 
-  async function post(event, state, speaker, { body, base }, situation, betId = null) {
+  async function post(event, state, speaker, { body, base, translations }, situation, betId = null) {
     await store.ensureSyntheticUser?.({ id: speaker.id, name: speaker.name, persona: speaker.persona });
     const eventKey = encodeURIComponent(event.id);
-    const result = await handleMatchChat({ req: { method: 'POST' }, url: new URL(`http://sim/api/events/${eventKey}/chat`), parts: ['api', 'events', eventKey, 'chat'], userId: speaker.id, isAuthenticated: true, readBody: async () => ({ body, betId }) });
+    const result = await handleMatchChat({ req: { method: 'POST', [SIM_INTERNAL]: true }, url: new URL(`http://sim/api/events/${eventKey}/chat`), parts: ['api', 'events', eventKey, 'chat'], userId: speaker.id, isAuthenticated: true, readBody: async () => ({ body, betId, translations }) });
     if (result?.status !== 201) return null;
     state.recent = [...state.recent.slice(-59), base];
     state.lastSpoke.set(speaker.id, clock());
@@ -235,7 +242,7 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
         if (!line) continue;
         await store.ensureSyntheticUser?.({ id: speaker.id, name: speaker.name, persona: speaker.persona });
         if (!(await store.squadMembership(squad.id, speaker.id))) await store.addSquadMember(squad.id, speaker.id, 'member');
-        const result = await invoke('POST', `/api/squads/${encodeURIComponent(squad.id)}/chat`, { userId: speaker.id, body: { body: line.body, betId: sharing ? shared.betId : undefined } });
+        const result = await invoke('POST', `/api/squads/${encodeURIComponent(squad.id)}/chat`, { userId: speaker.id, body: { body: line.body, translations: line.translations, betId: sharing ? shared.betId : undefined } });
         if (result.status !== 201) continue;
         state.recent = [...state.recent.slice(-59), line.base];
         state.lastSpoke.set(speaker.id, clock());

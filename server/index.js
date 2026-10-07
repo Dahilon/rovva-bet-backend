@@ -17,7 +17,8 @@ import { createHistoricalReplay } from './historicalReplay.js';
 import { toDetailEvent, toListEvent } from './eventViews.js';
 import { createMatchChat } from './matchChat.js';
 import { startSimulation } from './sim/start.js';
-import { simulatedUserFrom } from './sim/trust.js';
+import { SIM_INTERNAL, simulatedUserFrom } from './sim/trust.js';
+import { languageFrom, localize, trustedTranslations } from './localize.js';
 
 export const REAL_MONEY_ENABLED = false;
 
@@ -246,6 +247,7 @@ export function createRovvaRequestHandler(options = {}) {
         const bet = { ...result.bet, userId };
         const persisted = await store.acceptBetTransaction({ bet, ledgerEntry: result.ledgerEntry, auditEvent: { id: idFactory('AUDIT'), action: 'bet.accepted', entityId: bet.id, runId: replay?.info().run?.id, requestId: replayAuditContext.requestId, eventId: quote.eventId, outcome: quote.outcome, canonicalSelection, displayedSelection: replayAuditContext.displayedSelection, displayedOdds: replayAuditContext.displayedOdds, quoteId: quote.id, odds: quote.odds, createdAt: now() } });
         replayAuditContext = null;
+        if (persisted.duplicate) return json(res, 200, { duplicate: true, bet: publicBetWithAssets(persisted.bet), wallet: await store.serializeWallet(userId) });
         return json(res, 201, { duplicate: false, bet: publicBetWithAssets(persisted.bet), wallet: await store.serializeWallet(userId), ledgerEntry: persisted.ledgerEntry });
       }
       if (req.method === 'GET' && url.pathname === '/api/bets') return json(res, 200, { bets: (await store.bets(userId)).map(publicBetWithAssets) });
@@ -338,7 +340,7 @@ export function createRovvaRequestHandler(options = {}) {
         if (parts[3] === 'chat' && req.method === 'GET') {
           const after = Math.max(0, Number.parseInt(url.searchParams.get('after') || '0', 10) || 0);
           const limit = Math.min(100, Math.max(1, Number.parseInt(url.searchParams.get('limit') || '50', 10) || 50));
-          const messages = await store.listSquadPosts(parts[2], { after, limit });
+          const messages = (await store.listSquadPosts(parts[2], { after, limit })).map((post) => localize(post, languageFrom(url)));
           return json(res, 200, { messages, cursor: messages.length ? messages.at(-1).seq : after });
         }
         if (parts[3] === 'positions' && req.method === 'GET') return json(res, 200, { positions: await store.squadPositions(parts[2]) });
@@ -352,8 +354,8 @@ export function createRovvaRequestHandler(options = {}) {
             const bet = await store.bet(betId, userId);
             if (!bet) throw notFound('Position not found.');
           }
-          const post = await store.createSquadPost({ id: idFactory('post'), squadId: squad.id, userId, betId, body: message.slice(0, 2000), createdAt: now() });
-          return json(res, 201, { message: post });
+          const post = await store.createSquadPost({ id: idFactory('post'), squadId: squad.id, userId, betId, body: message.slice(0, 2000), translations: trustedTranslations(body.translations, req[SIM_INTERNAL] === true, 2000), createdAt: now() });
+          return json(res, 201, { message: localize(post, languageFrom(url)) });
         }
       }
       if (req.method === 'POST' && parts[0] === 'api' && parts[1] === 'squads' && parts[2] && parts[3] === 'positions' && parts[4] && parts.length === 5) {
