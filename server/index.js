@@ -335,7 +335,12 @@ export function createRovvaRequestHandler(options = {}) {
       }
       if (parts[0] === 'api' && parts[1] === 'squads' && parts[2] && parts.length === 4 && ['chat', 'positions'].includes(parts[3])) {
         const { squad, membership } = await loadSquadForViewer(store, parts[2], userId);
-        if (parts[3] === 'chat' && req.method === 'GET') return json(res, 200, { messages: await store.listSquadPosts(parts[2]) });
+        if (parts[3] === 'chat' && req.method === 'GET') {
+          const after = Math.max(0, Number.parseInt(url.searchParams.get('after') || '0', 10) || 0);
+          const limit = Math.min(100, Math.max(1, Number.parseInt(url.searchParams.get('limit') || '50', 10) || 50));
+          const messages = await store.listSquadPosts(parts[2], { after, limit });
+          return json(res, 200, { messages, cursor: messages.length ? messages.at(-1).seq : after });
+        }
         if (parts[3] === 'positions' && req.method === 'GET') return json(res, 200, { positions: await store.squadPositions(parts[2]) });
         if (parts[3] === 'chat' && req.method === 'POST') {
           if (!membership) throw forbidden('Only squad members can post in chat.');

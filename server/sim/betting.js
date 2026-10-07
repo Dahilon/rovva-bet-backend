@@ -42,6 +42,7 @@ export function chooseStake(balance, persona, rng) {
 export function createBettor({ invoke, rng, startingBalance = 1000, staleShare = 0.08 }) {
   const stats = { placed: 0, rejected: 0, failed: 0, staked: 0, reasons: {} };
   const balances = new Map();
+  const lastBets = new Map(); // userId -> their latest accepted bet, so they can share it with a squad
   let attempts = 0;
   const reasonOf = (response) => String(response.body?.error || `HTTP ${response.status}`).slice(0, 70);
   const note = (kind, reason) => { stats[kind] += 1; if (reason) stats.reasons[reason] = (stats.reasons[reason] || 0) + 1; };
@@ -72,7 +73,9 @@ export function createBettor({ invoke, rng, startingBalance = 1000, staleShare =
         const wallet = Number(bet.body.wallet?.balance);
         if (Number.isFinite(wallet)) balances.set(person.id, wallet);
         note('placed'); stats.staked += stake;
-        return { betId: bet.body.bet.id, outcome, stake, odds: Number(quote.body.quote.odds) || seen };
+        const placed = { betId: bet.body.bet.id, eventId: event.id, outcome, stake, odds: Number(quote.body.quote.odds) || seen };
+        lastBets.set(person.id, placed);
+        return placed;
       }
       const reason = reasonOf(bet);
       // The price moved: a person taps "update price" and tries again once.
@@ -84,5 +87,5 @@ export function createBettor({ invoke, rng, startingBalance = 1000, staleShare =
     return null;
   }
 
-  return { place, stats, balances, syncBalance };
+  return { place, stats, balances, syncBalance, lastBet: (userId) => lastBets.get(userId) };
 }

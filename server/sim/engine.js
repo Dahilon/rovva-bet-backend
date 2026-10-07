@@ -27,13 +27,14 @@ const poisson = (rng, lambda) => { let k = 0; let p = 1; const limit = Math.exp(
 function hashUnit(text) { let h = 2166136261; for (const ch of text) { h ^= ch.charCodeAt(0); h = Math.imul(h, 16777619); } return ((h >>> 0) % 100000) / 100000; }
 
 export function createSimulation({ store, provider, handleMatchChat, invoke = null, now = () => new Date().toISOString(), clock = Date.now, population, config = {} }) {
-  const settings = { maxCrowd: 250, liveCap: 24, preCap: 6, betLiveCap: 6, betPreCap: 1.2, pickShare: 0.35, maxBetsPerUserPerEvent: 2, users: 400, seed: 1, perTickCap: 6, betsPerTickCap: 3, repeatWindowMs: 90_000, burstMs: 75_000, ...config };
+  const settings = { maxCrowd: 250, liveCap: 24, preCap: 6, betLiveCap: 6, betPreCap: 1.2, pickShare: 0.35, maxBetsPerUserPerEvent: 2, users: 400, seed: 1, maxSquads: 8, squadRateBoost: 1, perTickCap: 6, betsPerTickCap: 3, repeatWindowMs: 90_000, burstMs: 75_000, ...config };
   const rng = mulberry32(settings.seed);
   const people = population || generatePopulation({ count: settings.users, seed: settings.seed });
   const memory = new Map();
   const pools = new Map();
   const bettor = invoke ? createBettor({ invoke, rng }) : null;
-  const chatStats = { messages: 0 };
+  const chatStats = { messages: 0, squadMessages: 0 };
+  const eventIndex = new Map(); // latest view of each event, so squad shares can name teams
 
   const mem = (id) => { if (!memory.has(id)) memory.set(id, { bets: new Map(), init: false, status: null, score: null, minute: null, pct: null, pctAt: 0, burstUntil: 0, queue: [], recent: [], lastSpoke: new Map(), seenCards: 0 }); return memory.get(id); };
 
@@ -152,6 +153,7 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
   async function tickEvent(event, dtSeconds, budget) {
     const nowMs = Date.parse(now());
     const state = mem(event.id);
+    eventIndex.set(event.id, event);
     for (const trigger of detect(event, state, clock())) schedule(state, trigger);
     const crowd = crowdFor(event, nowMs, settings);
     if (crowd.present <= 0 && !state.queue.length) return [];
@@ -207,15 +209,54 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
     return posted;
   }
 
+  // Squads: synthetic members join public squads and chat through the real squad route; some share a real bet.
+  const TALK_CLUBS = ['Arsenal', 'City', 'United', 'Liverpool', 'Chelsea', 'Giorgis', 'Bunna', 'Barcelona', 'Real Madrid'];
+  async function tickSquads(dtSeconds, budget) {
+    if (!invoke || !store.listSquads) return [];
+    const squads = (await store.listSquads(people[0].id)).filter((squad) => squad.visibility === 'public').slice(0, settings.maxSquads);
+    const posted = [];
+    for (const squad of squads) {
+      if (budget.left <= 0) break;
+      const state = mem(`squad:${squad.id}`);
+      const size = Math.max(6, Math.min(60, 6 + 3 * (squad.memberCount || 1)));
+      const rate = Math.min(2.2, 0.4 + size * 0.025) * settings.squadRateBoost;
+      const n = Math.min(poisson(rng, (rate / 60) * dtSeconds), 2);
+      if (!n) continue;
+      const pool = people.map((person) => ({ person, key: hashUnit(`squad:${squad.id}|${person.id}`) })).sort((a, b) => a.key - b.key).slice(0, size).map((entry) => entry.person);
+      for (let i = 0; i < n && budget.left > 0; i += 1) {
+        const speaker = pickSpeaker({ home: '', away: '' }, state, pool);
+        if (!speaker) break;
+        const shared = bettor?.lastBet(speaker.id);
+        const event = shared && eventIndex.get(shared.eventId);
+        const sharing = Boolean(event) && rng() < 0.25 && !state.bets.get(shared.betId);
+        const team = sharing ? shortName(shared.outcome === 'home' ? event.home : shared.outcome === 'away' ? event.away : 'the draw') : (speaker.persona.team ? shortName(speaker.persona.team) : pickOne(rng, TALK_CLUBS));
+        const context = { team, odds: sharing ? shared.odds.toFixed(2) : undefined, stake: sharing ? String(shared.stake) : undefined };
+        const line = chooseLine(sharing ? 'squad_share' : 'squad_chat', speaker, context, state, { englishOnly: sharing && shared.outcome === 'draw' });
+        if (!line) continue;
+        await store.ensureSyntheticUser?.({ id: speaker.id, name: speaker.name, persona: speaker.persona });
+        if (!(await store.squadMembership(squad.id, speaker.id))) await store.addSquadMember(squad.id, speaker.id, 'member');
+        const result = await invoke('POST', `/api/squads/${encodeURIComponent(squad.id)}/chat`, { userId: speaker.id, body: { body: line.body, betId: sharing ? shared.betId : undefined } });
+        if (result.status !== 201) continue;
+        state.recent = [...state.recent.slice(-59), line.base];
+        state.lastSpoke.set(speaker.id, clock());
+        if (sharing) state.bets.set(shared.betId, 1);
+        chatStats.squadMessages += 1; budget.left -= 1;
+        posted.push({ squadId: squad.id, userId: speaker.id, name: speaker.name, body: line.body, situation: sharing ? 'squad_share' : 'squad_chat' });
+      }
+    }
+    return posted;
+  }
+
   return {
     people, settings,
-    stats: () => ({ messages: chatStats.messages, bets: bettor ? { ...bettor.stats, reasons: { ...bettor.stats.reasons } } : null }),
+    stats: () => ({ messages: chatStats.messages, squadMessages: chatStats.squadMessages, bets: bettor ? { ...bettor.stats, reasons: { ...bettor.stats.reasons } } : null }),
     async seed() { for (const person of people) await store.ensureSyntheticUser?.({ id: person.id, name: person.name, persona: person.persona }); return people.length; },
     async tick(dtSeconds = 2) {
       const events = await provider.getEvents();
       const budget = { left: settings.perTickCap, bets: settings.betsPerTickCap };
       const posted = [];
       for (const event of events) { if (budget.left <= 0) break; posted.push(...await tickEvent(event, dtSeconds, budget)); }
+      posted.push(...await tickSquads(dtSeconds, budget));
       return posted;
     },
   };

@@ -167,14 +167,17 @@ export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE 
       state.squadMembers = state.squadMembers.filter((member) => !(member.squadId === squadId && member.userId === userId));
       save();
     },
-    listSquadPosts(squadId) {
-      return state.squadPosts
+    listSquadPosts(squadId, { after = 0, limit = 50 } = {}) {
+      const all = state.squadPosts
+        .map((post, index) => ({ ...post, seq: post.seq ?? index + 1 }))
         .filter((post) => post.squadId === squadId)
-        .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt))
-        .map((post) => ({ ...post, name: state.users.find((user) => user.id === post.userId)?.name || 'Rovva player' }));
+        .sort((a, b) => a.seq - b.seq);
+      const page = after > 0 ? all.filter((post) => post.seq > after).slice(0, limit) : all.slice(-limit);
+      return page.map((post) => ({ ...post, name: state.users.find((user) => user.id === post.userId)?.name || 'Rovva player' }));
     },
     createSquadPost({ id, squadId, userId, betId = null, body, createdAt }) {
-      const post = { id, squadId, userId, betId, body, createdAt };
+      const seq = state.squadPosts.reduce((max, post, index) => Math.max(max, post.seq ?? index + 1), 0) + 1;
+      const post = { id, seq, squadId, userId, betId, body, createdAt };
       state.squadPosts.push(post);
       save();
       return { ...post, name: state.users.find((user) => user.id === userId)?.name || 'Rovva player' };
@@ -216,6 +219,7 @@ export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE 
       const walletIds = new Set(state.wallets.filter((wallet) => synthetic.has(wallet.userId)).map((wallet) => wallet.id));
       state.matchChatMessages = state.matchChatMessages.filter((message) => !synthetic.has(message.userId));
       state.squadPosts = state.squadPosts.filter((post) => !synthetic.has(post.userId));
+      state.squadMembers = state.squadMembers.filter((member) => !synthetic.has(member.userId));
       state.bets = state.bets.filter((bet) => !betIds.has(bet.id));
       state.settlements = state.settlements.filter((settlement) => !betIds.has(settlement.betId));
       state.ledger = state.ledger.filter((entry) => !betIds.has(entry.betId) && !walletIds.has(entry.walletId));

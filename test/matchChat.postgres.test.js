@@ -70,7 +70,7 @@ test('PostgreSQL end to end: simulated bets reconcile in the database and purge 
     let wall = 9_000_000;
     const sim = createSimulation({ ...handler.context, invoke: createInvoker(handler), clock: () => wall, config: { seed: 21, users: 60, betLiveCap: 30, betPreCap: 12, betsPerTickCap: 3 } });
     await sim.seed();
-    for (let t = 0; t < 240; t += 2) { wall += 2000; await sim.tick(2); }
+    for (let t = 0; t < 1800; t += 2) { wall += 2000; await sim.tick(2); }
     const { bets } = sim.stats();
     assert.ok(bets.placed >= 10, `only ${bets.placed} bets placed`);
     assert.equal(bets.failed, 0, JSON.stringify(bets.reasons));
@@ -79,6 +79,13 @@ test('PostgreSQL end to end: simulated bets reconcile in the database and purge 
     assert.equal(Number(total.staked), bets.staked * 100);
     const unreconciled = (await pool.query(`SELECT count(*)::int AS n FROM wallets w JOIN users u ON u.id = w.user_id WHERE u.is_synthetic AND w.opening_balance_minor + coalesce((SELECT sum(amount_minor) FROM ledger_entries l WHERE l.wallet_id = w.id), 0) <> w.balance_minor`)).rows[0].n;
     assert.equal(unreconciled, 0, 'every simulated wallet reconciles with its ledger');
+    // Squad chat through the real route: members only, linked bets are the poster's own, and the cursor works on PostgreSQL.
+    const squadPosts = (await pool.query(`SELECT p.id, p.seq, p.bet_id, p.user_id FROM squad_posts p JOIN users u ON u.id = p.user_id WHERE u.is_synthetic AND p.squad_id = 'demo-squad' ORDER BY p.seq`)).rows;
+    assert.ok(squadPosts.length > 0, 'simulated squad chat reached PostgreSQL');
+    assert.equal((await pool.query(`SELECT count(*)::int AS n FROM squad_posts p WHERE p.squad_id = 'demo-squad' AND p.user_id LIKE 'sim-%' AND NOT EXISTS (SELECT 1 FROM squad_members m WHERE m.squad_id = p.squad_id AND m.user_id = p.user_id)`)).rows[0].n, 0, 'only members post');
+    assert.equal((await pool.query(`SELECT count(*)::int AS n FROM squad_posts p WHERE p.bet_id IS NOT NULL AND p.user_id LIKE 'sim-%' AND NOT EXISTS (SELECT 1 FROM bets b WHERE b.id = p.bet_id AND b.user_id = p.user_id)`)).rows[0].n, 0, 'shares link to the poster\'s own bets');
+    const newer = await store.listSquadPosts('demo-squad', { after: squadPosts[0].seq });
+    assert.ok(newer.every((post) => post.seq > squadPosts[0].seq) && newer.length >= squadPosts.length - 1);
     const removed = await store.purgeSyntheticUsers();
     assert.equal(removed.bets, bets.placed);
     assert.equal((await pool.query('SELECT count(*)::int AS n FROM users WHERE is_synthetic')).rows[0].n, 0);

@@ -248,6 +248,7 @@ export function createPostgresStore({ connectionString = process.env.DATABASE_UR
         const synthetic = `SELECT id FROM users WHERE is_synthetic`;
         const messages = (await client.query(`DELETE FROM match_chat_messages WHERE user_id IN (${synthetic})`)).rowCount;
         await client.query(`DELETE FROM squad_posts WHERE user_id IN (${synthetic})`);
+        await client.query(`DELETE FROM squad_members WHERE user_id IN (${synthetic})`);
         await client.query(`DELETE FROM settlements WHERE bet_id IN (SELECT id FROM bets WHERE user_id IN (${synthetic}))`);
         await client.query(`DELETE FROM ledger_entries WHERE wallet_id IN (SELECT id FROM wallets WHERE user_id IN (${synthetic}))`);
         const bets = (await client.query(`DELETE FROM bets WHERE user_id IN (${synthetic})`)).rowCount;
@@ -257,15 +258,17 @@ export function createPostgresStore({ connectionString = process.env.DATABASE_UR
         return { users, messages, bets };
       } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
     },
-    async listSquadPosts(squadId) {
-      const result = await query(`SELECT p.id, p.squad_id AS "squadId", p.user_id AS "userId", u.name, p.bet_id AS "betId", p.body, p.created_at AS "createdAt"
-        FROM squad_posts p JOIN users u ON u.id = p.user_id WHERE p.squad_id = $1 ORDER BY p.created_at ASC`, [squadId]);
+    async listSquadPosts(squadId, { after = 0, limit = 50 } = {}) {
+      const columns = `p.seq::int AS seq, p.id, p.squad_id AS "squadId", p.user_id AS "userId", u.name, p.bet_id AS "betId", p.body, p.created_at AS "createdAt"`;
+      const result = after > 0
+        ? await query(`SELECT ${columns} FROM squad_posts p JOIN users u ON u.id = p.user_id WHERE p.squad_id = $1 AND p.seq > $2 ORDER BY p.seq ASC LIMIT $3`, [squadId, after, limit])
+        : await query(`SELECT * FROM (SELECT ${columns} FROM squad_posts p JOIN users u ON u.id = p.user_id WHERE p.squad_id = $1 ORDER BY p.seq DESC LIMIT $2) latest ORDER BY seq ASC`, [squadId, limit]);
       return result.rows;
     },
     async createSquadPost({ id, squadId, userId, betId = null, body, createdAt }) {
       const result = await query(`INSERT INTO squad_posts (id, squad_id, user_id, bet_id, body, created_at)
         VALUES ($1,$2,$3,$4,$5,$6)
-        RETURNING id, squad_id AS "squadId", user_id AS "userId", bet_id AS "betId", body, created_at AS "createdAt"`, [id, squadId, userId, betId, body, createdAt]);
+        RETURNING seq::int AS seq, id, squad_id AS "squadId", user_id AS "userId", bet_id AS "betId", body, created_at AS "createdAt"`, [id, squadId, userId, betId, body, createdAt]);
       const user = await this.user(userId);
       return { ...result.rows[0], name: user?.name || 'Rovva player' };
     },
