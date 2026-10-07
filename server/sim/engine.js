@@ -58,11 +58,11 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
 
   const mem = (id) => { if (!memory.has(id)) memory.set(id, { realCursor: null, repliedAt: new Map(), bets: new Map(), room: null, burstUntil: 0, queue: [], outbox: [], recent: [], lastSpoke: new Map() }); return memory.get(id); };
 
-  // Slow overlapping waves (about 11, 4 and 1.5 minutes) give a believable rise and fall of about +-14 %.
+  // Slow overlapping waves (about 9, 3.5 and 1.3 minutes) give a clear, natural rise and fall of up to about +-35 %.
   function driftFor(eventId, nowMs) {
     const minutes = nowMs / 60_000;
     const phase = (salt) => hashUnit(`${eventId}|drift${salt}`) * Math.PI * 2;
-    return 1 + 0.08 * Math.sin(minutes / 11 * Math.PI * 2 + phase(1)) + 0.04 * Math.sin(minutes / 4 * Math.PI * 2 + phase(2)) + 0.02 * Math.sin(minutes / 1.5 * Math.PI * 2 + phase(3));
+    return 1 + 0.22 * Math.sin(minutes / 9 * Math.PI * 2 + phase(1)) + 0.09 * Math.sin(minutes / 3.5 * Math.PI * 2 + phase(2)) + 0.04 * Math.sin(minutes / 1.3 * Math.PI * 2 + phase(3));
   }
 
   function poolFor(event, present) {
