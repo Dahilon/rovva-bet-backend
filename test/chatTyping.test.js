@@ -49,13 +49,13 @@ test('a longer message takes longer to type than a short one', async () => {
   const { sim, call, tick } = setup();
   await sim.seed();
   const typedFor = new Map(); const firstSeen = new Map(); const lengths = new Map();
-  for (let second = 1; second <= 200; second += 1) {
+  for (let second = 1; second <= 700; second += 1) {
     const posted = await tick();
     for (const name of (await call('GET', '/api/events/derby/chat?after=0&limit=1')).body.typing.names) if (!firstSeen.has(name)) firstSeen.set(name, second);
     for (const message of posted) if (firstSeen.has(message.name) && !typedFor.has(message.name)) { typedFor.set(message.name, second - firstSeen.get(message.name)); lengths.set(message.name, message.body.length); }
   }
-  const short = [...lengths].filter(([, length]) => length <= 25).map(([name]) => typedFor.get(name));
-  const long = [...lengths].filter(([, length]) => length >= 55).map(([name]) => typedFor.get(name));
+  const short = [...lengths].filter(([, length]) => length <= 22).map(([name]) => typedFor.get(name));
+  const long = [...lengths].filter(([, length]) => length >= 40).map(([name]) => typedFor.get(name));
   assert.ok(short.length >= 5 && long.length >= 5, `${short.length} short and ${long.length} long messages`);
   const mean = (values) => values.reduce((a, b) => a + b, 0) / values.length;
   assert.ok(mean(long) > mean(short), `short ${mean(short).toFixed(1)}s, long ${mean(long).toFixed(1)}s`);

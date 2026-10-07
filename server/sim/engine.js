@@ -8,6 +8,7 @@ import { BET_WEIGHT, betsPerMinute, createBettor } from './betting.js';
 import { AMHARIC, ENGLISH } from './translations.js';
 import { SIM_INTERNAL } from './trust.js';
 import { classifyMessage } from './replies.js';
+import { humanize } from './humanize.js';
 import { createCombinedFeed, createManualFeed, createSnapshotFeed, homePct, minuteOf, parseScore } from './matchFeed.js';
 
 export { parseScore };
@@ -21,6 +22,21 @@ export const shortName = (name) => SHORT_NAMES[String(name || '').toLowerCase()]
 const norm = (name) => String(name || '').toLowerCase();
 const supports = (club, team) => Boolean(club) && (norm(team).includes(norm(club)) || norm(club).includes(norm(team)));
 
+// Kickoff as people say it in Ethiopia (East Africa Time, UTC+3): the weekday, the time, and "tonight" / "tomorrow" / "on Saturday".
+export const DAYS_EN = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+const DAYS_AM = ['እሑድ', 'ሰኞ', 'ማክሰኞ', 'ረቡዕ', 'ሐሙስ', 'አርብ', 'ቅዳሜ'];
+export function kickoffWords(event, nowMs) {
+  const start = Date.parse(event.scheduledAt || '');
+  if (!Number.isFinite(start) || start <= nowMs) return null;
+  const eat = (ms) => new Date(ms + 3 * 3_600_000);
+  const kickoff = eat(start); const today = eat(nowMs);
+  const dayDiff = Math.round((Date.UTC(kickoff.getUTCFullYear(), kickoff.getUTCMonth(), kickoff.getUTCDate()) - Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate())) / 86_400_000);
+  const weekday = kickoff.getUTCDay();
+  const time = `${String(kickoff.getUTCHours()).padStart(2, '0')}:${String(kickoff.getUTCMinutes()).padStart(2, '0')}`;
+  if (dayDiff === 0) { const evening = kickoff.getUTCHours() >= 17; return { day: DAYS_EN[weekday], time, when: evening ? 'tonight' : 'today', dayAm: DAYS_AM[weekday], whenAm: evening ? 'ዛሬ ማታ' : 'ዛሬ' }; }
+  if (dayDiff === 1) return { day: DAYS_EN[weekday], time, when: 'tomorrow', dayAm: DAYS_AM[weekday], whenAm: 'ነገ' };
+  return { day: DAYS_EN[weekday], time, when: `on ${DAYS_EN[weekday]}`, dayAm: DAYS_AM[weekday], whenAm: `በ${DAYS_AM[weekday]}` };
+}
 const poisson = (rng, lambda) => { let k = 0; let p = 1; const limit = Math.exp(-lambda); do { k += 1; p *= rng(); } while (p > limit); return k - 1; };
 function hashUnit(text) { let h = 2166136261; for (const ch of text) { h ^= ch.charCodeAt(0); h = Math.imul(h, 16777619); } return ((h >>> 0) % 100000) / 100000; }
 
@@ -67,33 +83,42 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
     const side = extra.side || loyal || (rng() < 0.5 ? 'home' : 'away');
     const team = side === 'home' ? home : away;
     const pct = homePct(event);
+    const kickoff = event.status === 'scheduled' ? kickoffWords(event, Date.parse(now())) : null;
     return {
       home, away, team, other: side === 'home' ? away : home, fav: homeFav ? home : away, dog: homeFav ? away : home,
       score: event.score || undefined, minute: event.replayMinute ? String(minuteOf(event)) : undefined, pct: pct == null ? undefined : String(pct),
-      odds: odds[side] ? Number(odds[side]).toFixed(2) : undefined, oddsDraw: odds.draw ? Number(odds.draw).toFixed(2) : undefined, ...extra.values,
+      odds: odds[side] ? Number(odds[side]).toFixed(2) : undefined, oddsDraw: odds.draw ? Number(odds.draw).toFixed(2) : undefined,
+      oddsDog: (homeFav ? odds.away : odds.home) ? Number(homeFav ? odds.away : odds.home).toFixed(2) : undefined, oddsFav: (homeFav ? odds.home : odds.away) ? Number(homeFav ? odds.home : odds.away).toFixed(2) : undefined,
+      todayish: event.status !== 'scheduled' || (kickoff ? ['today', 'tonight'].includes(kickoff.when) : true),
+      ...(kickoff ? { day: kickoff.day, time: kickoff.time, when: kickoff.when, _am: { day: kickoff.dayAm, when: kickoff.whenAm } } : {}), ...extra.values,
     };
   }
 
   // Prefers lines nobody has said recently; when a personality runs out it widens gradually, but never repeats the last few.
   function chooseLine(situation, speaker, context, state, { englishOnly = false } = {}) {
-    const lines = (PHRASES[situation] || []).filter(([text, language, personas]) => (!englishOnly || language === 'en') && (!personas || personas.includes(speaker.persona.archetype)) && slotsOf(text).every((slot) => KNOWN_SLOTS.has(slot) && context[slot] !== undefined));
-    const notIn = (recent) => lines.filter(([text]) => !recent.includes(fill(text, context)));
+    const speakable = (text, language) => (context.todayish !== false || !/(\btoday\b|\bzare\b|ዛሬ)/i.test(`${text} ${language === 'geez' ? ENGLISH[text] || '' : AMHARIC[text] || ''}`)); // "who wins today?" is for today
+    const lines = (PHRASES[situation] || []).filter(([text, language, personas]) => (!englishOnly || language === 'en') && (!personas || personas.includes(speaker.persona.archetype)) && slotsOf(text).every((slot) => KNOWN_SLOTS.has(slot) && context[slot] !== undefined) && speakable(text, language));
+    const spokenAs = (text, language) => fill(text, language === 'geez' ? { ...context, ...(context._am || {}) } : context);
+    const notIn = (recent) => lines.filter(([text, language]) => !recent.includes(spokenAs(text, language)));
     const pool = [notIn(state.recent), notIn(state.recent.slice(-12)), notIn(state.recent.slice(-3))].find((candidates) => candidates.length);
     if (!pool) return null;
     const languages = [...new Set(pool.map(([, language]) => language))];
     const language = weightedPick(rng, languages.map((key) => [key, speaker.persona.lang[key] ?? 0.05]));
     const [text] = pickOne(rng, pool.filter(([, lang]) => lang === language));
-    const base = fill(text, context);
+    const amharicContext = { ...context, ...(context._am || {}), ...(context.team === 'the draw' ? { team: 'አቻ' } : {}) }; // a draw bet and weekday names read naturally in Amharic
+    const base = fill(text, language === 'geez' ? amharicContext : context);
+    const spoken = language === 'geez' ? base : humanize(base, speaker.persona, rng); // typed like a person, not a template
     const tail = rng() < 0.22 && base.length < 200 && !/\p{Extended_Pictographic}\s*$/u.test(base) ? pickOne(rng, EMOJI_TAILS[language]) : '';
     // Every line also exists in the other language, so the same message can be shown in the viewer's header language.
     const counterpart = language === 'geez' ? ENGLISH[text] : AMHARIC[text];
-    const amharicContext = context.team === 'the draw' ? { ...context, team: 'አቻ' } : context; // a draw bet reads naturally in Amharic
     const other = counterpart ? fill(counterpart, language === 'geez' ? context : amharicContext, text) : base;
-    const translations = language === 'geez' ? { en: `${other}${tail}`, am: `${base}${tail}` } : { en: `${base}${tail}`, am: `${other}${tail}` };
-    return { body: `${base}${tail}`, base, translations };
+    const otherSpoken = language === 'geez' ? humanize(other, speaker.persona, rng) : other;
+    const translations = language === 'geez' ? { en: `${otherSpoken}${tail}`, am: `${base}${tail}` } : { en: `${spoken}${tail}`, am: `${other}${tail}` };
+    return { body: `${spoken}${tail}`, base, translations };
   }
   function fill(text, context, basis = text) {
-    const odds = /\bdraw\b/i.test(basis) && context.oddsDraw ? context.oddsDraw : context.odds;
+    // The price quoted always belongs to the side the line names: the underdog, the favourite, the draw, or the speaker's own team.
+    const odds = /\{dog\}/.test(basis) && context.oddsDog ? context.oddsDog : /\{fav\}/.test(basis) && context.oddsFav ? context.oddsFav : /\bdraw\b/i.test(basis) && context.oddsDraw ? context.oddsDraw : context.odds;
     return text.replace(/\{(\w+)\}/g, (_, slot) => (slot === 'odds' ? odds : context[slot]) ?? '');
   }
 
@@ -155,10 +180,11 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
     return room;
   }
 
-  function situationFor(event, state, crowd) {
+  function situationFor(event, state, crowd, speaker = null) {
+    const hours = (Date.parse(event.scheduledAt || event.startsAt || '') - Date.parse(now())) / 3_600_000;
+    if (speaker && isFan(event, speaker) && (event.status === 'live' || (event.status === 'scheduled' && hours <= 48)) && rng() < 0.14) return 'banter_rivals';
     if (event.status === 'live') return weightedPick(rng, [['idle_live', 55], ['lean', 12], ['react', 14], ['question', 6], ['tip', 5], ['swing', 0]]);
     if (event.status === 'final' || event.status === 'settled') return weightedPick(rng, [['fulltime_neutral', 40], ['react', 30], ['tip', 5]]);
-    const hours = (Date.parse(event.scheduledAt || event.startsAt || '') - Date.parse(now())) / 3_600_000;
     if (hours <= 2) return weightedPick(rng, [['pre_soon', 40], ['pre_near', 25], ['lean', 15], ['question', 10], ['react', 10]]);
     if (hours <= 24) return weightedPick(rng, [['pre_near', 55], ['question', 12], ['lean', 15], ['react', 12], ['tip', 6]]);
     return weightedPick(rng, [['pre_far', 60], ['question', 15], ['lean', 10], ['react', 15]]);
@@ -258,7 +284,7 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
       if (item.kind === 'goal') { const reaction = sideReaction(speaker, event, item.side); situation = reaction === 'win' ? 'goal_cheer' : reaction === 'loss' ? 'goal_groan' : 'goal_neutral'; extra = { side: item.side, values: { player: item.player, ...(item.score ? { score: item.score } : {}) } }; }
       else if (item.kind === 'fulltime') { const reaction = sideReaction(speaker, event, item.winnerSide); situation = !item.winnerSide ? 'fulltime_draw' : reaction === 'win' ? 'fulltime_win' : reaction === 'loss' ? 'fulltime_loss' : 'fulltime_neutral'; extra = { side: item.winnerSide || undefined }; }
       else if (item.kind === 'swing') extra = { side: 'home', values: { from: String(item.from), to: String(item.to) } };
-      else if (item.kind === 'reply') { situation = item.info.kind === 'greeting' ? 'reply_greeting' : item.info.kind === 'question' ? weightedPick(rng, [['lean', 60], ['react', 25], ['idle_live', 15]]) : 'react'; extra = { side: item.info.team || undefined }; }
+      else if (item.kind === 'reply') { situation = item.info.kind === 'greeting' ? 'reply_greeting' : item.info.kind === 'question' ? weightedPick(rng, event.status === 'live' ? [['lean', 60], ['react', 25], ['idle_live', 15]] : [['lean', 65], ['react', 35]]) : 'react'; extra = { side: item.info.team || undefined }; }
       let line = chooseLine(situation, speaker, contextFor(event, speaker, extra), state);
       if (!line) continue;
       if (item.kind === 'reply') line = addressTo(line, item.mention);
@@ -281,7 +307,7 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
         room.next.set(id, clock() + 5_000 + Math.max(settings.minGapMs, expDelay(mean))); // 5 s allows for the time spent typing
         if (clock() - dueAt > 5_000) continue; // a timer that fell far behind (paused room, slow tick) is rescheduled, not fired late in a flood
         if (budget.left <= 0) break;
-        const situation = situationFor(event, state, crowd);
+        const situation = situationFor(event, state, crowd, speaker);
         const line = chooseLine(situation, speaker, contextFor(event, speaker), state);
         if (!line) continue;
         send(event, state, speaker, line, situation, { onPosted: () => spawnReplies(event, state, speaker, line, situation, 0) });
