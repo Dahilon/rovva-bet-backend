@@ -26,6 +26,7 @@ try {
     return payload;
   }
   for (const fixture of replay.info().fixtures) {
+    console.log(`Verifying ${fixture.name} (${fixture.id})`);
     await request('/api/replay/control', { action: 'restart', fixtureId: fixture.id });
     let { event } = await request(`/api/events/${fixture.id}`);
     assert.equal(event.resultOutcome, null, `${event.home} vs ${event.away}: result must stay hidden before finish`);
@@ -39,7 +40,7 @@ try {
     if (!marketAt(bundle, runTime).active) {
       for (const outcome of event.outcomeKeys) {
         const rejected = await request('/api/quotes', { eventId: fixture.id, outcome }, 409);
-        assert.match(rejected.error || '', /suspended|finished|valid quote/i);
+        assert.match(rejected.error || '', /suspended|finished|unavailable|valid quote/i);
         suspendedRejections++;
       }
       const observations = bundle.markets.find(m => m.id === bundle.selectedMarketId).outcomes
@@ -59,7 +60,7 @@ try {
     await request('/api/replay/control', { action: 'suspend' });
     for (const outcome of event.outcomeKeys) {
       const rejected = await request('/api/quotes', { eventId: fixture.id, outcome }, 409);
-      assert.match(rejected.error || '', /suspended|finished|valid quote/i);
+      assert.match(rejected.error || '', /suspended|finished|unavailable|valid quote/i);
       suspendedRejections++;
     }
     await request('/api/replay/control', { action: 'resume-market' });

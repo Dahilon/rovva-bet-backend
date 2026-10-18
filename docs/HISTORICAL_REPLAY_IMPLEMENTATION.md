@@ -78,6 +78,15 @@ and 5173 in their own terminals. From the frontend directory:
 npm run dev:replay
 ```
 
+To keep the ordinary app running beside replay, use alternate ports instead:
+
+```bash
+ROVVA_REPLAY_FRONTEND_PORT=5174 ROVVA_REPLAY_API_PORT=8788 npm run dev:replay
+```
+
+Open `http://127.0.0.1:5174/demo/states`. The launcher defaults to ports
+5173/8787 when these overrides are omitted.
+
 This starts both processes, uses the existing local archive, disables Supabase
 for this isolated session, and needs neither Docker nor PostgreSQL. It does not
 edit either `.env`. Open `http://127.0.0.1:5173/demo/states`, select a fixture and

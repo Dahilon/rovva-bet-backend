@@ -33,9 +33,13 @@ export function createMockSportsbookProvider({ clock = liveClock } = {}) {
       quotes.set(quote.id, quote);
       return quote;
     },
-    async placeBet(request) {
+    async validateBetQuote(request) {
       const quote = quotes.get(request.quoteId);
       if (!quote || new Date(quote.expiresAt) <= new Date(clock.now())) throw new Error('Quote expired.');
+      return { valid: true, quote };
+    },
+    async placeBet(request) {
+      const { quote } = await this.validateBetQuote(request);
       const providerBetId = `MOCK-BET-${Date.now().toString(36).toUpperCase()}`;
       bets.set(providerBetId, { providerBetId, request, status: 'accepted', acceptedAt: clock.now() });
       return { providerBetId, status: 'accepted', acceptedAt: clock.now(), quote };

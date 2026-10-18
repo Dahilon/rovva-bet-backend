@@ -25,7 +25,7 @@ function authAs(userId) {
 }
 
 test('demo user can see and manage the seeded demo squad', async () => {
-  const handler = createRovvaRequestHandler({ store: createDevelopmentStore({ persist: false }), authenticate: async () => null });
+  const handler = createRovvaRequestHandler({ store: createDevelopmentStore({ persist: false }), authenticate: async () => ({ id: 'demo-user' }) });
   const list = await request(handler, 'GET', '/api/squads');
   assert.ok(list.body.squads.some((squad) => squad.id === 'demo-squad'));
 

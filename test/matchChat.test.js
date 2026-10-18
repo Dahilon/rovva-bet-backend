@@ -74,7 +74,7 @@ test('signed-in users cannot choose a display name; required auth blocks anonymo
 });
 
 test('the HTTP handler serves chat before the generic event routes', async () => {
-  const handler = createRovvaRequestHandler({ store: createDevelopmentStore({ persist: false }) });
+  const handler = createRovvaRequestHandler({ store: createDevelopmentStore({ persist: false }), authenticate: async () => ({ id: 'demo-user' }) });
   const call = async (method, url, body) => {
     const req = Readable.from(body ? [JSON.stringify(body)] : []);
     Object.assign(req, { method, url, headers: {} });

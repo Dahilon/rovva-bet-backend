@@ -46,15 +46,12 @@ test('bet volume follows the same crowd model as chat', () => {
 
 test('a network request cannot pretend to be a simulated user, even with the header and the flag on', async () => {
   await withSimulation(async () => {
-    const store = createDevelopmentStore({ persist: false });
-    await store.ensureSyntheticUser({ id: 'sim-0001', name: 'sim_one', persona: {} });
-    const handler = createRovvaRequestHandler({ store });
+    const handler = createRovvaRequestHandler({ store: createDevelopmentStore({ persist: false }) });
     const req = Readable.from([]);
     Object.assign(req, { method: 'GET', url: '/api/wallet', headers: { 'x-rovva-sim-user': 'sim-0001' } });
-    let status; let body = '';
+    let status, body = '';
     await handler(req, { writeHead(code) { status = code; }, end(value = '') { body = String(value); } });
-    // Either the request is refused, or it is treated as the ordinary demo user; it must never become the simulated user.
-    assert.ok(status === 401 || JSON.parse(body).wallet?.id === 'demo-wallet', `status ${status}: ${body.slice(0, 120)}`);
+    assert.equal(status, 401, 'anonymous network requests cannot read the shared demo wallet');
   });
 });
 

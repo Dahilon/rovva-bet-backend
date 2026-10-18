@@ -6,5 +6,6 @@ export const SIM_INTERNAL = Symbol('rovva.simulation.internal');
 export function simulatedUserFrom(req, env = process.env) {
   if (env.ROVVA_SIMULATION !== '1' || env.NODE_ENV === 'production' || req?.[SIM_INTERNAL] !== true) return null;
   const id = req.headers?.['x-rovva-sim-user'];
-  return typeof id === 'string' && /^sim-\d{4,}$/.test(id) ? id : null;
+  // Accept legacy IDs only for existing local test fixtures; all generated actors use `sim:`.
+  return typeof id === 'string' && (/^sim:[A-Za-z0-9:_-]{4,120}$/.test(id) || /^sim-\d{4,}$/.test(id)) ? id : null;
 }

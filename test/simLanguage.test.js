@@ -47,7 +47,7 @@ test('localize swaps the body only when a translation for that language exists, 
 test('chat is returned in the viewer\'s language; people\'s own messages are untouched; clients cannot inject translations', async () => {
   await withSimulation(async () => {
     const store = createDevelopmentStore({ persist: false });
-    const handler = createRovvaRequestHandler({ store });
+    const handler = createRovvaRequestHandler({ store, authenticate: async () => ({ id: 'demo-user' }) });
     const invoke = createInvoker(handler); // in-process, so it is trusted to supply translations
     const eventId = 'st-george-bunna';
     const sim = { id: 'sim-0001' };
@@ -73,12 +73,12 @@ test('chat is returned in the viewer\'s language; people\'s own messages are unt
 test('squad chat honours the language too', async () => {
   await withSimulation(async () => {
     const store = createDevelopmentStore({ persist: false });
-    const handler = createRovvaRequestHandler({ store });
+    const handler = createRovvaRequestHandler({ store, authenticate: async () => ({ id: 'demo-user' }) });
     const invoke = createInvoker(handler);
     await store.ensureSyntheticUser({ id: 'sim-0001', name: 'sim_one', persona: {} });
     await store.addSquadMember('demo-squad', 'sim-0001');
     await invoke('POST', '/api/squads/demo-squad/chat', { userId: 'sim-0001', body: { body: 'Betam des yilal, squad!', translations: { en: 'Betam des yilal, squad!', am: 'በጣም ደስ ይላል ቡድን!' } } });
-    await invoke('POST', '/api/squads/demo-squad/chat', { body: { body: 'my own words' } });
+    await invoke('POST', '/api/squads/demo-squad/chat', { userId: 'sim-0001', body: { body: 'my own words' } });
     assert.deepEqual((await invoke('GET', '/api/squads/demo-squad/chat?lang=am')).body.messages.map((message) => message.body), ['በጣም ደስ ይላል ቡድን!', 'my own words']);
     assert.deepEqual((await invoke('GET', '/api/squads/demo-squad/chat')).body.messages.map((message) => message.body), ['Betam des yilal, squad!', 'my own words']);
   });

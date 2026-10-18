@@ -73,11 +73,10 @@ export function createHistoricalReplay({ archive = createArchive(process.env.ROV
     const quoteTimes = [...new Set(market.outcomes.flatMap(outcome => outcome.observations
       .filter(point => point.active && point.decimalOdds > 1).map(point => point.timeMs)))].sort((a, b) => a - b);
     const openTimes = quoteTimes.filter(timeMs => marketAt(bundle, timeMs).active);
-    const opening = openTimes.filter(timeMs => timeMs <= bundle.startMs).at(-1) ?? openTimes.find(timeMs => timeMs > bundle.startMs);
+    // Preserve the full pre-match line history instead of jumping to the last
+    // quote before kickoff. This lets users place a demo bet at historical prices.
+    const opening = openTimes.find(timeMs => timeMs <= bundle.startMs) ?? openTimes.find(timeMs => timeMs > bundle.startMs);
     if (opening == null) fail('This fixture has no complete active price interval.');
-    // Start at the last real, complete pre-match offer when one exists. Some
-    // archived books suspend at kickoff and never reopen in-play; starting at
-    // kickoff in those cases strands the replay on a closed market.
     run = { id: `run-${randomUUID()}`, fixtureId: bundle.id, timeMs: opening, playing: false, speed: 60, overrides: {}, createdAt: new Date(wallNow()).toISOString() };
     anchoredAt = wallNow(); loadStore(); checkpoint();
   }
@@ -130,7 +129,7 @@ export function createHistoricalReplay({ archive = createArchive(process.env.ROV
       matchEvents: visibleMatchEvents.map(item => ({ ...item, time: `${item.minute}′` })),
       matchEventSource: timeline?.source || null, matchEventSourceUrl: timeline?.sourceUrl || null,
       replayMinute: matchClock,
-      oddsSource: `Historical replay · ${market.bookmaker}`, cashoutPolicy: 'stake-90-percent-v1', marketAvailable: market.active,
+      oddsSource: `Historical replay · ${market.bookmaker}`, cashoutPolicy: 'demo-implied-value-5-percent-haircut', marketAvailable: market.active,
     };
   }
   function replayMarkets(bundle, timeMs, suspended, finished) {
@@ -138,6 +137,7 @@ export function createHistoricalReplay({ archive = createArchive(process.env.ROV
     const anchor = bundle.markets.find(m => m.id === bundle.selectedMarketId);
     const supported = new Map([
       ['1x2', ['MATCH_RESULT', 'Match result']],
+      ['moneyline', ['MATCH_RESULT', 'Winner']],
       ['doublechance', ['DOUBLE_CHANCE', 'Double chance']],
       ['drawnobet', ['DRAW_NO_BET', 'Draw no bet']],
       ['totals', ['TOTAL_GOALS', 'Total goals']],
@@ -147,11 +147,12 @@ export function createHistoricalReplay({ archive = createArchive(process.env.ROV
     ]);
     const score = String(bundle.score || '').split(/[–-]/).map(Number);
     const [homeGoals, awayGoals] = score;
-    return bundle.markets.filter(m => m.bookmaker === anchor?.bookmaker && m.period === 'fulltime' && supported.has(m.type) &&
+    return bundle.markets.filter(m => m.bookmaker === anchor?.bookmaker && (m.period === 'fulltime' || m.type === 'moneyline' && m.period === 'result') && supported.has(m.type) &&
       m.outcomes.length >= 2 && m.outcomes.every(o => (o.playerId == null || o.playerId === '0') && o.observations.length) &&
       (!['totals', 'teamtotals-team1', 'teamtotals-team2'].includes(m.type) || Number.isFinite(m.line) && Math.abs(Math.abs(m.line % 1) - 0.5) < 1e-9))
       .map(m => {
-        const [type, label] = supported.get(m.type);
+        const [type, defaultLabel] = supported.get(m.type);
+        const label = m.type === 'moneyline' ? m.name || defaultLabel : defaultLabel;
         const snapshot = marketAt(bundle, timeMs, suspended, m.id, continuousDemo);
         const selections = m.outcomes.map(outcome => {
           let name = outcome.name;
@@ -207,9 +208,15 @@ export function createHistoricalReplay({ archive = createArchive(process.env.ROV
   }
   function info() {
     return { enabled: true, run: run ? { ...run, overrides: undefined, timestamp: now() } : null,
-      fixtures: bundles.map(b => ({ id: b.id, name: b.participants.map(p => p.name).join(' vs '), sport: b.sport, startMs: b.startMs, endMs: b.endMs })),
+      fixtures: bundles.map(b => {
+        const market = b.markets.find(item => item.id === b.selectedMarketId);
+        const quoteTimes = [...new Set((market?.outcomes || []).flatMap(outcome => (outcome.observations || []).map(point => point.timeMs)))].sort((a, c) => a - c);
+        const openTimes = quoteTimes.filter(timeMs => marketAt(b, timeMs).active);
+        const replayStartMs = openTimes.find(timeMs => timeMs <= b.startMs) ?? openTimes.find(timeMs => timeMs > b.startMs) ?? b.startMs;
+        return { id: b.id, name: b.participants.map(p => p.name).join(' vs '), sport: b.sport, startMs: b.startMs, endMs: b.endMs, replayStartMs };
+      }),
       coverage: { imported: bundles.length, participantAssets: Object.values(archive.registry.entities).filter(e => e.kind === 'participant' && e.asset?.verified).length },
-      cashoutPolicy: 'Simulated sale returns 90% of original stake while the market is open.' };
+      cashoutPolicy: 'Demo implied-value estimate less a 5% illustrative haircut; not operator pricing.' };
   }
   function control(body) {
     tick();
@@ -228,6 +235,15 @@ export function createHistoricalReplay({ archive = createArchive(process.env.ROV
       const bundle = bundles.find(item => item.id === run.fixtureId);
       run.timeMs = Math.min(bundle?.endMs ?? run.timeMs + seconds * 1000, run.timeMs + seconds * 1000);
       if (bundle && run.timeMs >= bundle.endMs) run.playing = false;
+    } else if (body.action === 'seek') {
+      const targetMs = Number(body.timeMs);
+      const bundle = bundles.find(item => item.id === run.fixtureId);
+      if (!bundle || !Number.isFinite(targetMs)) fail('Choose a valid time in this recorded match.');
+      const fixtureInfo = info().fixtures.find(item => item.id === bundle.id);
+      if (targetMs < fixtureInfo.replayStartMs || targetMs > bundle.endMs) fail('Choose a time inside the recorded odds window.');
+      if (targetMs < run.timeMs && backing.state.bets.some(bet => bet.eventId === bundle.id)) fail('Replay cannot move backward after a demo bet; start a new run to review an earlier time.');
+      run.timeMs = targetMs;
+      run.playing = false;
     } else if (body.action === 'finish') {
       const bundle = bundles.find(b => b.id === run.fixtureId);
       run.timeMs = bundle.endMs; run.playing = false;
@@ -285,7 +301,7 @@ export function createHistoricalReplay({ archive = createArchive(process.env.ROV
       return { id: idFactory('QUOTE'), eventId, marketId, selectionId, marketType: market.type, period: market.period, line: market.line,
         outcome: pick.outcome, selectionLabel: pick.label, odds: pick.odds, quotedAt: now(), expiresAt: new Date(run.timeMs + 60000).toISOString(), runId: run.id };
     },
-    async placeBet(request) {
+    async validateBetQuote(request) {
       const quote = backing.quote(request.quoteId);
       const event = await this.getEvent(request.eventId);
       if (!run) fail('No historical match replay is active.');
@@ -293,6 +309,10 @@ export function createHistoricalReplay({ archive = createArchive(process.env.ROV
       const pick = market?.selections.find(item => item.id === request.selectionId);
       if (!market?.active) fail(market?.status === 'suspended' ? 'Market is suspended. No bet was placed.' : 'Recorded market price is unavailable. No bet was placed.');
       if (!quote || quote.runId !== run.id || Date.parse(quote.expiresAt) <= run.timeMs || quote.odds !== pick?.odds) fail('Quote expired or price changed. Request a fresh quote.');
+      return { valid: true, quote, event, market, selection: pick };
+    },
+    async placeBet(request) {
+      await this.validateBetQuote(request);
       return { providerBetId: idFactory('REPLAY-BET'), status: 'accepted', acceptedAt: now() };
     },
     async getBetStatus(id) { return backing.state.bets.find(b => b.providerBetId === id) || null; },

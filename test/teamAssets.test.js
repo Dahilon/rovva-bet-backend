@@ -57,7 +57,7 @@ test('HTTP events and old bets expose saved logos and image endpoint serves the 
   const url = teamAssets.storeImage(png, 'image/png');
   teamAssets.save(teamKey(event, 'Arsenal'), { asset: { verified: true, url } });
   let events = [event];
-  const handler = createRovvaRequestHandler({ teamAssets, provider: { getEvents: async () => events }, authenticate: async () => null, store: { bets: async () => [{ eventId: event.id, stakeMinor: 100, potentialReturnMinor: 200 }] } });
+  const handler = createRovvaRequestHandler({ teamAssets, provider: { getEvents: async () => events }, authenticate: async () => ({ id: 'demo-user' }), store: { upsertUser: async () => {}, bets: async () => [{ eventId: event.id, stakeMinor: 100, potentialReturnMinor: 200 }] } });
   async function get(url) {
     let code, headers, body;
     await handler({ url, method: 'GET', headers: {} }, { writeHead(c, h) { code = c; headers = h; }, end(b) { body = b; } });

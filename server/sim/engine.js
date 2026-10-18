@@ -261,7 +261,7 @@ export function createSimulation({ store, provider, handleMatchChat, invoke = nu
     const page = await store.listMatchChat(event.id, { after: state.realCursor, limit: 20 });
     for (const message of page) {
       state.realCursor = Math.max(state.realCursor, message.seq);
-      if (/^sim-\d+/.test(message.userId)) continue;
+      if (/^sim:/.test(message.userId) || /^sim-\d+/.test(message.userId)) continue;
       if (clock() - (state.repliedAt.get(message.userId) || 0) < 20_000) continue;
       state.repliedAt.set(message.userId, clock());
       const info = classifyMessage(message.body, event, shortName);

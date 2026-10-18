@@ -1,7 +1,16 @@
-function providerError(response) {
-  if (response.status === 401 || response.status === 403) throw Object.assign(new Error('The Odds API credentials are missing or invalid.'), { statusCode: 502 });
-  if (response.status === 429) throw Object.assign(new Error('The Odds API quota or rate limit was reached.'), { statusCode: 429 });
-  if (!response.ok) throw Object.assign(new Error(`The Odds API returned HTTP ${response.status}.`), { statusCode: response.status >= 500 ? 502 : 400 });
+async function providerError(response) {
+  if (response.status === 401) {
+    let providerCode = '';
+    try {
+      const body = await response.clone().json();
+      providerCode = String(body.error_code || body.error || '');
+    } catch {}
+    if (providerCode === 'OUT_OF_USAGE_CREDITS') throw Object.assign(new Error('The Odds API subscription has no usage credits remaining.'), { statusCode: 503, providerFailureCode: 'provider-quota' });
+    throw Object.assign(new Error('The Odds API rejected the API key.'), { statusCode: 502, providerFailureCode: 'provider-auth' });
+  }
+  if (response.status === 403) throw Object.assign(new Error('The Odds API denied access to this request.'), { statusCode: 502, providerFailureCode: 'provider-access' });
+  if (response.status === 429) throw Object.assign(new Error('The Odds API quota or rate limit was reached.'), { statusCode: 429, providerFailureCode: 'provider-rate-limit' });
+  if (!response.ok) throw Object.assign(new Error(`The Odds API returned HTTP ${response.status}.`), { statusCode: response.status >= 500 ? 502 : 400, providerFailureCode: response.status >= 500 ? 'provider-upstream' : 'provider-request' });
 }
 
 function decimalPrice(value) {
@@ -33,7 +42,9 @@ function normalizeEvent(event, fetchedAt) {
         key: market.key,
         bookmaker: bookmaker.key,
         bookmakerName: bookmaker.title || bookmaker.key,
-        updatedAt: market.last_update || bookmaker.last_update || fetchedAt,
+        // Keep the provider's quote timestamp distinct from our receipt time.
+        // Falling back to fetchedAt would make an old quote look newly priced.
+        updatedAt: market.last_update || bookmaker.last_update || null,
         outcomes,
       });
     }
@@ -54,15 +65,21 @@ function normalizeEvent(event, fetchedAt) {
   };
 }
 
-export function createTheOddsApiProvider({ apiKey = process.env.THE_ODDS_API_KEY, baseUrl = 'https://api.the-odds-api.com/v4', fetchImpl = globalThis.fetch } = {}) {
+export function createTheOddsApiProvider({ apiKey = process.env.THE_ODDS_API_KEY, baseUrl = 'https://api.the-odds-api.com/v4', fetchImpl = globalThis.fetch, requestTimeoutMs = Number(process.env.ROVVA_ODDS_REQUEST_TIMEOUT_MS) || 8_000 } = {}) {
   if (typeof fetchImpl !== 'function') throw new Error('A server-side fetch implementation is required.');
   const request = async (path, params = {}) => {
-    if (!apiKey) throw Object.assign(new Error('THE_ODDS_API_KEY is not configured.'), { statusCode: 503 });
+    if (!apiKey) throw Object.assign(new Error('THE_ODDS_API_KEY is not configured.'), { statusCode: 503, providerFailureCode: 'provider-configuration' });
     const url = new URL(`${baseUrl.replace(/\/$/, '')}${path}`);
     url.searchParams.set('apiKey', apiKey);
     for (const [key, value] of Object.entries(params)) if (value !== undefined && value !== null && value !== '') url.searchParams.set(key, String(value));
-    const response = await fetchImpl(url, { headers: { Accept: 'application/json' } });
-    providerError(response);
+    let response;
+    try {
+      response = await fetchImpl(url, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(requestTimeoutMs) });
+    } catch (error) {
+      const timedOut = error?.name === 'TimeoutError' || error?.name === 'AbortError';
+      throw Object.assign(new Error(timedOut ? 'The Odds API request timed out.' : 'The Odds API request could not connect.'), { statusCode: 502, providerFailureCode: timedOut ? 'provider-timeout' : 'provider-network' });
+    }
+    await providerError(response);
     return response.json();
   };
   return {

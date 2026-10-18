@@ -16,7 +16,10 @@ export function createOddsPapiHistoryProvider({ archive, apiKey = process.env.OD
     const metered = !['/account', '/historical-odds'].includes(endpoint);
     if (endpoint !== '/account' && allowance === null) await request('/account', {}, { fresh: true });
     if (metered && (used >= budget || allowance <= reserve)) throw new Error('Import request budget reached; cached work is preserved.');
-    const cooldown = endpoint === '/historical-odds' ? 5100 : endpoint === '/settlements' ? 2100 : 1100;
+    // OddsPapi documents a 2s fixture cooldown. Keep the slower historical
+    // and settlement intervals explicit as well so multi-window imports do
+    // not burn the account on avoidable 429 responses.
+    const cooldown = endpoint === '/fixtures' ? 2100 : endpoint === '/historical-odds' ? 5100 : endpoint === '/settlements' ? 2100 : 1100;
     await sleep(Math.max(0, cooldown - (Date.now() - (lastCalls.get(endpoint) || 0))));
     const url = new URL(`https://api.oddspapi.io/v4${endpoint}`);
     url.searchParams.set('apiKey', apiKey);
@@ -26,6 +29,15 @@ export function createOddsPapiHistoryProvider({ archive, apiKey = process.env.OD
     let response;
     try { response = await fetchImpl(url, { signal: AbortSignal.timeout(45000) }); }
     catch { throw new Error(`OddsPapi ${endpoint}: network request failed (credentials redacted).`); }
+    // The provider can return a short retry window even when our local
+    // endpoint cooldown has elapsed (especially after a resumed import).
+    // Retry once without charging another logical request.
+    if (response.status === 429) {
+      const retryAfter = Number(response.headers.get('retry-after'));
+      await sleep(Math.max(2100, Number.isFinite(retryAfter) ? retryAfter * 1000 : 2500));
+      try { response = await fetchImpl(url, { signal: AbortSignal.timeout(45000) }); }
+      catch { throw new Error(`OddsPapi ${endpoint}: network request failed (credentials redacted).`); }
+    }
     if (!response.ok) throw new Error(`OddsPapi ${endpoint}: HTTP ${response.status}. Import can be resumed.`);
     const payload = await response.json();
     if (endpoint === '/account') {

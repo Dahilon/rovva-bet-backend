@@ -4,10 +4,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import pg from 'pg';
 import { migratePostgres } from '../server/database.js';
+import { verifyLedger } from '../server/ledger/index.js';
 import { createPostgresStore } from '../server/postgresStore.js';
 import { createRovvaRequestHandler } from '../server/index.js';
 import { createSimulation } from '../server/sim/engine.js';
 import { createInvoker } from '../server/sim/invoke.js';
+import { createMockSportsbookProvider } from '../src/providers/mockSportsbookProvider.js';
 
 const url = process.env.ROVVA_TEST_DATABASE_URL;
 test('PostgreSQL match chat store: ordering, cursor, names, synthetic flag, active count', { skip: !url && 'set ROVVA_TEST_DATABASE_URL to run' }, async () => {
@@ -66,7 +68,7 @@ test('PostgreSQL end to end: simulated bets reconcile in the database and purge 
   const pool = new pg.Pool({ connectionString: url, max: 2 });
   try {
     const store = createPostgresStore({ connectionString: url });
-    const handler = createRovvaRequestHandler({ store });
+    const handler = createRovvaRequestHandler({ store, provider: createMockSportsbookProvider() });
     let wall = 9_000_000;
     const sim = createSimulation({ ...handler.context, invoke: createInvoker(handler), clock: () => wall, config: { seed: 21, users: 60, betLiveCap: 30, betPreCap: 12, betsPerTickCap: 3 } });
     await sim.seed();
@@ -77,8 +79,12 @@ test('PostgreSQL end to end: simulated bets reconcile in the database and purge 
     const total = (await pool.query(`SELECT count(*)::int AS n, coalesce(sum(b.stake_minor),0)::bigint AS staked FROM bets b JOIN users u ON u.id = b.user_id WHERE u.is_synthetic`)).rows[0];
     assert.equal(total.n, bets.placed);
     assert.equal(Number(total.staked), bets.staked * 100);
-    const unreconciled = (await pool.query(`SELECT count(*)::int AS n FROM wallets w JOIN users u ON u.id = w.user_id WHERE u.is_synthetic AND w.opening_balance_minor + coalesce((SELECT sum(amount_minor) FROM ledger_entries l WHERE l.wallet_id = w.id), 0) <> w.balance_minor`)).rows[0].n;
-    assert.equal(unreconciled, 0, 'every simulated wallet reconciles with its ledger');
+    // Every wallet must equal the sum of its ledger entries, per bucket, and every transaction must balance.
+    const report = await verifyLedger(pool);
+    assert.equal(report.ok, true, `every simulated wallet reconciles with its ledger: ${JSON.stringify(report)}`);
+    const heldVsOpenBets = (await pool.query(`SELECT count(*)::int AS n FROM wallets w JOIN users u ON u.id = w.user_id WHERE u.is_synthetic
+      AND w.held_minor <> coalesce((SELECT sum(stake_minor) FROM bets b WHERE b.user_id = w.user_id AND b.status IN ('pending','accepted','live','under_review')), 0)`)).rows[0].n;
+    assert.equal(heldVsOpenBets, 0, 'held money equals the stakes of open bets');
     // Squad chat through the real route: members only, linked bets are the poster's own, and the cursor works on PostgreSQL.
     const squadPosts = (await pool.query(`SELECT p.id, p.seq, p.bet_id, p.user_id FROM squad_posts p JOIN users u ON u.id = p.user_id WHERE u.is_synthetic AND p.squad_id = 'demo-squad' ORDER BY p.seq`)).rows;
     assert.ok(squadPosts.length > 0, 'simulated squad chat reached PostgreSQL');
@@ -96,7 +102,7 @@ test('PostgreSQL end to end: simulated bets reconcile in the database and purge 
     const richer = (await pool.query(`SELECT w.user_id, w.balance_minor FROM wallets w JOIN users u ON u.id = w.user_id WHERE u.is_synthetic LIMIT 1`)).rows[0];
     assert.equal(await store.creditSyntheticWallet(richer.user_id, 50_000, { id: `topup-${richer.user_id}-${Date.now()}` }), Number(richer.balance_minor) + 50_000);
     assert.equal(await store.creditSyntheticWallet('demo-user', 50_000), null, 'only simulated wallets can be topped up');
-    assert.equal((await pool.query(`SELECT count(*)::int AS n FROM wallets w JOIN users u ON u.id = w.user_id WHERE u.is_synthetic AND w.opening_balance_minor + coalesce((SELECT sum(amount_minor) FROM ledger_entries l WHERE l.wallet_id = w.id), 0) <> w.balance_minor`)).rows[0].n, 0, 'still reconciles after a top-up');
+    assert.equal((await verifyLedger(pool)).ok, true, 'still reconciles after a top-up');
     const removed = await store.purgeSyntheticUsers();
     assert.equal(removed.bets, bets.placed);
     assert.equal((await pool.query('SELECT count(*)::int AS n FROM users WHERE is_synthetic')).rows[0].n, 0);

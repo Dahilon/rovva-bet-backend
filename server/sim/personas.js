@@ -55,7 +55,7 @@ export function generatePopulation({ count = 400, seed = 1 } = {}) {
     used.add(handle);
     const archetype = weightedPick(rng, Object.entries(ARCHETYPES).map(([key, value]) => [key, value.weight]));
     const team = weightedPick(rng, CLUB_LOYALTIES);
-    people.push({ id: `sim-${String(index + 1).padStart(4, '0')}`, name: handle, persona: { archetype, team, rate: ARCHETYPES[archetype].rate * (0.6 + rng() * 0.8), lang: ARCHETYPES[archetype].lang } });
+    people.push({ id: `sim:${String(index + 1).padStart(4, '0')}`, name: handle, persona: { archetype, team, rate: ARCHETYPES[archetype].rate * (0.6 + rng() * 0.8), lang: ARCHETYPES[archetype].lang } });
   }
   return people;
 }

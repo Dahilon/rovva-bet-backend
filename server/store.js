@@ -2,13 +2,19 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fromMinorUnits } from '../src/domain/money.js';
 
+function requireUserId(userId) {
+  if (typeof userId !== 'string' || !userId.trim()) throw new TypeError('userId is required for user-owned store operations.');
+  return userId;
+}
+
 export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE || 'server/data/rovva-dev.json', persist = true } = {}) {
   const resolvedPath = path.resolve(filePath);
   const initial = {
     users: [{ id: 'demo-user', name: 'Demo Player', createdAt: '2026-09-27T12:00:00.000Z' }],
-    wallets: [{ id: 'demo-wallet', userId: 'demo-user', currency: 'ETB', balanceMinor: 100000, openingBalanceMinor: 100000 }],
+    wallets: [{ id: 'demo-wallet', userId: 'demo-user', currency: 'ETB', balanceMinor: 100000, heldMinor: 0, openingBalanceMinor: 100000 }],
     quotes: [], bets: [], ledger: [], settlements: [],
     squads: [{ id: 'demo-squad', ownerId: 'demo-user', name: 'Demo Squad', description: 'Seeded squad for the Skip Login demo path.', visibility: 'public', avatarUrl: null, positionSharingMode: 'all', createdAt: '2026-09-27T12:00:00.000Z', updatedAt: '2026-09-27T12:00:00.000Z' }],
+    chapaPaymentIntents: [], reconciliationItems: [], webhookEvents: [], heldStakes: {},
     squadMembers: [{ squadId: 'demo-squad', userId: 'demo-user', role: 'owner', createdAt: '2026-09-27T12:00:00.000Z' }],
     squadInvites: [], squadPosts: [], matchChatMessages: [], auditEvents: [],
     marketPriceHistory: [], externalMarketLinks: [], sportsbookOddsSnapshots: [],
@@ -22,7 +28,28 @@ export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE 
     fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
     fs.writeFileSync(resolvedPath, JSON.stringify(state, null, 2));
   };
-  const wallet = (userId = 'demo-user') => state.wallets.find((item) => item.userId === userId) || null;
+  const wallet = (userId) => {
+    const found = state.wallets.find((item) => item.userId === requireUserId(userId)) || null;
+    if (found && found.heldMinor == null) found.heldMinor = 0; // stores written before the held bucket existed
+    return found;
+  };
+  const OPEN_BET = new Set(['pending', 'accepted', 'live', 'under_review']);
+  // The live wallet object (the replay corrects balances in place), with derived fields that behave like the PostgreSQL wallet
+  // but never reach the persisted JSON.
+  const walletView = (userId) => {
+    const current = wallet(userId);
+    if (!current || Object.getOwnPropertyDescriptor(current, 'availableMinor')) return current;
+    const pending = (direction, test) => state.chapaPaymentIntents.filter((intent) => intent.userId === current.userId && intent.direction === direction && test(intent)).reduce((sum, intent) => sum + Number(intent.amountMinor), 0);
+    Object.defineProperties(current, {
+      availableMinor: { get: () => current.balanceMinor, enumerable: false, configurable: true },
+      pendingInMinor: { get: () => pending('deposit', (intent) => intent.status === 'pending'), enumerable: false, configurable: true },
+      pendingOutMinor: { get: () => pending('withdrawal', (intent) => intent.fundsReserved), enumerable: false, configurable: true },
+      ledgerSeq: { get: () => state.ledger.filter((entry) => entry.walletId === current.id).length, enumerable: false, configurable: true },
+      openReconciliationItems: { get: () => state.reconciliationItems.filter((item) => item.userId === current.userId && item.status === 'open').length, enumerable: false, configurable: true },
+      withdrawalsBlocked: { get: () => state.reconciliationItems.some((item) => item.userId === current.userId && item.status === 'open'), enumerable: false, configurable: true },
+    });
+    return current;
+  };
   return {
     state,
     save,
@@ -58,35 +85,140 @@ export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE 
     async sportsbookSnapshots({ provider = 'the-odds-api', eventId, limit = 10000 } = {}) {
       return state.sportsbookOddsSnapshots.filter((row) => row.provider === provider && (!eventId || row.providerEventId === String(eventId))).slice(-limit);
     },
-    user(userId = 'demo-user') { return state.users.find((item) => item.id === userId) || null; },
+    user(userId) { userId = requireUserId(userId); return state.users.find((item) => item.id === userId) || null; },
     upsertUser(user) {
       const current = state.users.find((item) => item.id === user.id);
-      const next = { id: user.id, name: user.name || user.email || 'Rovva player', email: user.email || null, phone: user.phone || null, authProvider: user.authProvider || null, authSubject: user.authSubject || null, createdAt: current?.createdAt || new Date().toISOString() };
+      const next = { id: requireUserId(user.id), name: user.name || user.email || 'Rovva player', email: user.email || null, phone: user.phone || null, authProvider: user.authProvider || null, authSubject: user.authSubject || null, isSynthetic: Boolean(current?.isSynthetic || user.isSynthetic), createdAt: current?.createdAt || new Date().toISOString() };
       if (current) Object.assign(current, next); else state.users.push(next);
-      if (!state.wallets.some((item) => item.userId === user.id)) state.wallets.push({ id: `wallet-${user.id}`, userId: user.id, currency: 'ETB', balanceMinor: 100000, openingBalanceMinor: 100000 });
+      if (!state.wallets.some((item) => item.userId === user.id)) state.wallets.push({ id: `wallet-${user.id}`, userId: user.id, currency: 'ETB', balanceMinor: 100000, heldMinor: 0, openingBalanceMinor: 100000 });
       save();
       return next;
     },
-    wallet(userId = 'demo-user') { return state.wallets.find((item) => item.userId === userId) || null; },
+    wallet(userId) { userId = requireUserId(userId); return walletView(userId); },
+    ensureWallet(userId) { userId = requireUserId(userId); if (!wallet(userId)) { state.wallets.push({ id: `wallet-${userId}`, userId, currency: 'ETB', balanceMinor: 100000, heldMinor: 0, openingBalanceMinor: 100000 }); save(); } },
     addQuote(quote) { state.quotes.push(quote); save(); return quote; },
     quote(id) { return state.quotes.find((quote) => quote.id === id); },
-    bets(userId = 'demo-user') { return state.bets.filter((bet) => bet.userId === userId); },
-    bet(id, userId = 'demo-user') { return state.bets.find((bet) => bet.id === id && bet.userId === userId); },
+    bets(userId) { userId = requireUserId(userId); return state.bets.filter((bet) => bet.userId === userId); },
+    bet(id, userId) { userId = requireUserId(userId); return state.bets.find((bet) => bet.id === id && bet.userId === userId); },
     addBet(bet) { state.bets.unshift(bet); save(); return bet; },
     updateBet(id, next) { const index = state.bets.findIndex((bet) => bet.id === id); if (index < 0) throw new Error('Bet not found.'); state.bets[index] = next; save(); return next; },
     addLedgerEntry(entry) { state.ledger.unshift(entry); save(); return entry; },
-    ledger(userId = 'demo-user') { const walletId = state.wallets.find((item) => item.userId === userId)?.id; return state.ledger.filter((entry) => entry.walletId === walletId); },
+    ledger(userId) { userId = requireUserId(userId); const walletId = state.wallets.find((item) => item.userId === userId)?.id; return state.ledger.filter((entry) => entry.walletId === walletId); },
+    createChapaIntent(intent) {
+      const existing = state.chapaPaymentIntents.find((item) => item.userId === intent.userId && item.idempotencyKey === intent.idempotencyKey);
+      if (existing) {
+        if (existing.direction !== intent.direction || existing.amountMinor !== intent.amountMinor) throw Object.assign(new Error('Idempotency key was already used for a different payment request.'), { statusCode: 409 });
+        return { created: false, intent: existing };
+      }
+      if (state.chapaPaymentIntents.some((item) => item.txRef === intent.txRef)) throw Object.assign(new Error('Duplicate payment reference.'), { statusCode: 409 });
+      const saved = { ...intent, status: 'initializing', checkoutUrl: null, providerReference: null, fundsReserved: false };
+      state.chapaPaymentIntents.unshift(saved);
+      save();
+      return { created: true, intent: saved };
+    },
+    updateChapaIntent({ id, status, checkoutUrl, providerReference, providerResponse = {} }) {
+      const intent = state.chapaPaymentIntents.find((item) => item.id === id);
+      if (!intent) return null;
+      // A callback can beat the initialize HTTP response. Never let that slower response undo final state.
+      if (intent.status !== 'success' || status === 'success') intent.status = status;
+      if (checkoutUrl) intent.checkoutUrl = checkoutUrl;
+      if (providerReference) intent.providerReference = providerReference;
+      intent.providerResponse = providerResponse;
+      intent.updatedAt = new Date().toISOString();
+      save();
+      return intent;
+    },
+    chapaIntentByRef(txRef, userId) {
+      userId = requireUserId(userId);
+      return state.chapaPaymentIntents.find((item) => item.txRef === txRef && item.userId === userId) || null;
+    },
+    chapaIntentForProvider(txRef) { return state.chapaPaymentIntents.find((item) => item.txRef === txRef) || null; },
+    completeChapaIntent({ txRef, userId, status, providerReference, ledgerId, description, createdAt }) {
+      userId = requireUserId(userId);
+      const intent = this.chapaIntentByRef(txRef, userId);
+      if (!intent) throw Object.assign(new Error('Payment reference not found.'), { statusCode: 404 });
+      const currentWallet = wallet(intent.userId);
+      if (!currentWallet) throw new Error('Wallet not found.');
+      if (intent.status === 'success') return { duplicate: true, status: 'success', balance: fromMinorUnits(currentWallet.balanceMinor) };
+      if (!['success', 'failed', 'pending'].includes(status)) throw new Error('Invalid payment status.');
+      if (intent.status === 'failed' && status === 'pending') return { duplicate: true, status: 'failed', balance: fromMinorUnits(currentWallet.balanceMinor) };
+      if (intent.status === 'failed' && status === 'success') {
+        // A provider now saying "success" for something we closed as failed is a discrepancy for a human, never an automatic credit.
+        this.flagPaymentForReconciliation({ txRef, kind: 'manual_review', detail: { providerStatus: status, internalState: 'failed' } });
+        return { duplicate: true, status: 'failed', balance: fromMinorUnits(currentWallet.balanceMinor), reconciliationRequired: true };
+      }
+      if (status !== 'success') {
+        if (intent.direction === 'withdrawal' && status === 'failed' && intent.fundsReserved) {
+          const balanceAfterMinor = currentWallet.balanceMinor + Number(intent.amountMinor);
+          currentWallet.balanceMinor = balanceAfterMinor;
+          currentWallet.heldMinor -= Number(intent.amountMinor);
+          state.ledger.unshift({ id: ledgerId, walletId: currentWallet.id, betId: null, type: 'withdrawal_refund', amountMinor: Number(intent.amountMinor), balanceAfterMinor, createdAt, description: `${description} refund` });
+          intent.fundsReserved = false;
+        }
+        intent.status = status;
+        intent.providerReference = providerReference || intent.providerReference;
+        intent.updatedAt = new Date().toISOString();
+        save();
+        return { duplicate: false, status };
+      }
+      const amountMinor = Number(intent.amountMinor);
+      const isDeposit = intent.direction === 'deposit';
+      if (!isDeposit && intent.fundsReserved) {
+        currentWallet.heldMinor -= amountMinor;
+        intent.fundsReserved = false;
+        intent.status = 'success';
+        intent.providerReference = providerReference || intent.providerReference;
+        intent.updatedAt = new Date().toISOString();
+        save();
+        return { duplicate: false, status: 'success', balance: fromMinorUnits(currentWallet.balanceMinor) };
+      }
+      if (!isDeposit && currentWallet.balanceMinor < amountMinor) throw Object.assign(new Error('Insufficient wallet balance for this test withdrawal.'), { statusCode: 409 });
+      const amountDelta = isDeposit ? amountMinor : -amountMinor;
+      const balanceAfterMinor = currentWallet.balanceMinor + amountDelta;
+      const ledgerEntry = { id: ledgerId, walletId: currentWallet.id, betId: null, type: intent.direction, amountMinor: amountDelta, balanceAfterMinor, createdAt, description };
+      currentWallet.balanceMinor = balanceAfterMinor;
+      state.ledger.unshift(ledgerEntry);
+      intent.status = 'success';
+      intent.providerReference = providerReference || intent.providerReference;
+      intent.updatedAt = new Date().toISOString();
+      save();
+      return { duplicate: false, status: 'success', balance: fromMinorUnits(balanceAfterMinor) };
+    },
+    reserveChapaWithdrawal({ txRef, userId, ledgerId, description, createdAt }) {
+      userId = requireUserId(userId);
+      const intent = this.chapaIntentByRef(txRef, userId);
+      if (!intent || intent.direction !== 'withdrawal') throw Object.assign(new Error('Test withdrawal not found.'), { statusCode: 404 });
+      if (intent.fundsReserved) return { duplicate: true, balance: fromMinorUnits(wallet(intent.userId).balanceMinor) };
+      const currentWallet = wallet(intent.userId);
+      const amountMinor = Number(intent.amountMinor);
+      if (state.reconciliationItems.some((item) => item.userId === intent.userId && item.status === 'open')) throw Object.assign(new Error('Withdrawals are paused while a payment on your account is under review. Deposits and bets are not affected.'), { statusCode: 409 });
+      if (!currentWallet || currentWallet.balanceMinor < amountMinor) throw Object.assign(new Error('Insufficient wallet balance for this test withdrawal.'), { statusCode: 409 });
+      const balanceAfterMinor = currentWallet.balanceMinor - amountMinor;
+      currentWallet.balanceMinor = balanceAfterMinor;
+      currentWallet.heldMinor += amountMinor;
+      state.ledger.unshift({ id: ledgerId, walletId: currentWallet.id, betId: null, type: 'withdrawal_pending', amountMinor: -amountMinor, balanceAfterMinor, createdAt, description });
+      intent.fundsReserved = true;
+      intent.status = 'pending';
+      intent.updatedAt = new Date().toISOString();
+      save();
+      return { duplicate: false, balance: fromMinorUnits(balanceAfterMinor) };
+    },
     addSettlement(settlement) { state.settlements.unshift(settlement); save(); return settlement; },
     addAuditEvent(event) { state.auditEvents.unshift(event); save(); return event; },
     acceptBetTransaction({ bet, ledgerEntry, auditEvent }) {
       const currentWallet = wallet(bet.userId);
       const duplicate = state.bets.find((item) => item.userId === bet.userId && item.idempotencyKey === bet.idempotencyKey);
-      if (duplicate) return { duplicate: true, bet: duplicate, ledgerEntry: state.ledger.find((entry) => entry.betId === duplicate.id) || null, balanceMinor: currentWallet.balanceMinor };
+      if (duplicate) {
+        if (duplicate.requestFingerprint && duplicate.requestFingerprint !== bet.requestFingerprint) throw Object.assign(new Error('This idempotency key was already used for a different bet.'), { statusCode: 409 });
+        return { duplicate: true, bet: duplicate, ledgerEntry: state.ledger.find((entry) => entry.betId === duplicate.id) || null, balanceMinor: currentWallet?.balanceMinor };
+      }
       if (!currentWallet || currentWallet.balanceMinor < bet.stakeMinor) throw new Error('Insufficient demo balance.');
       const balanceAfterMinor = currentWallet.balanceMinor - bet.stakeMinor;
       const nextLedgerEntry = { ...ledgerEntry, balanceAfterMinor };
       nextLedgerEntry.walletId = currentWallet.id;
       currentWallet.balanceMinor = balanceAfterMinor;
+      currentWallet.heldMinor += bet.stakeMinor;
+      state.heldStakes[bet.id] = bet.stakeMinor;
       state.bets.unshift(bet);
       state.ledger.unshift(nextLedgerEntry);
       state.auditEvents.unshift(auditEvent);
@@ -100,6 +232,7 @@ export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE 
       if (state.settlements.some((item) => item.betId === bet.id && item.result !== 'corrected')) throw new Error('Bet has already been settled.');
       const balanceAfterMinor = currentWallet.balanceMinor + settlement.creditMinor;
       if (balanceAfterMinor < 0) throw new Error('Settlement would make the wallet negative.');
+      if (settlement.result !== 'corrected' && state.heldStakes[bet.id] != null) { currentWallet.heldMinor -= state.heldStakes[bet.id]; delete state.heldStakes[bet.id]; }
       const nextLedgerEntry = ledgerEntry ? { ...ledgerEntry, walletId: currentWallet.id, balanceAfterMinor } : null;
       currentWallet.balanceMinor = balanceAfterMinor;
       state.bets = state.bets.map((item) => item.id === bet.id ? bet : item);
@@ -109,18 +242,67 @@ export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE 
       save();
       return { bet, settlement, ledgerEntry: nextLedgerEntry, balanceMinor: currentWallet.balanceMinor };
     },
-    serializeWallet(userId = 'demo-user') {
-      const current = wallet(userId);
-      return { ...current, balance: fromMinorUnits(current.balanceMinor) };
+    serializeWallet(userId) {
+      userId = requireUserId(userId);
+      const current = walletView(userId);
+      return { ...current, availableMinor: current.availableMinor, pendingInMinor: current.pendingInMinor, pendingOutMinor: current.pendingOutMinor, ledgerSeq: current.ledgerSeq, openReconciliationItems: current.openReconciliationItems, withdrawalsBlocked: current.withdrawalsBlocked, balance: fromMinorUnits(current.availableMinor), available: fromMinorUnits(current.availableMinor), held: fromMinorUnits(current.heldMinor), pendingIn: fromMinorUnits(current.pendingInMinor), pendingOut: fromMinorUnits(current.pendingOutMinor) };
     },
-    listSquads(userId = 'demo-user') {
+    // The JSON store keeps one balance plus a held bucket; it has no double-entry ledger. These mirror the PostgreSQL ledger API so callers do not care which store is behind them.
+    flagPaymentForReconciliation({ txRef, kind = 'reversal', detail = {} }) {
+      const intent = state.chapaPaymentIntents.find((item) => item.txRef === txRef);
+      const id = intent ? `rec-${intent.id}-${kind}` : `rec-ref-${txRef}-${kind}`;
+      if (!state.reconciliationItems.some((item) => item.id === id)) {
+        state.reconciliationItems.push({ id, userId: intent?.userId || null, transactionId: intent?.id || null, provider: 'chapa', providerRef: txRef, kind: intent ? kind : 'unknown_reference', status: 'open', detail, openedAt: new Date().toISOString() });
+        save();
+      }
+      return { flagged: Boolean(intent), unknownReference: !intent, id };
+    },
+    recordWebhookEvent({ provider = 'chapa', eventHash }) {
+      const key = `${provider}:${eventHash}`;
+      const seen = state.webhookEvents.find((item) => item.key === key);
+      if (seen) return { first: false, id: seen.id, processed: seen.processed };
+      const record = { key, id: state.webhookEvents.length + 1, processed: false };
+      state.webhookEvents.push(record);
+      save();
+      return { first: true, id: record.id, processed: false };
+    },
+    finishWebhookEvent(id) { const record = state.webhookEvents.find((item) => item.id === id); if (record) { record.processed = true; save(); } },
+    reconciliationItems({ status = 'open', limit = 100 } = {}) { return state.reconciliationItems.filter((item) => item.status === status).slice(0, limit); },
+    resolveReconciliationItem({ id, resolution, resolvedBy, note }) {
+      if (!['resolved', 'dismissed'].includes(resolution)) throw Object.assign(new Error('Resolution must be "resolved" or "dismissed".'), { statusCode: 400 });
+      if (!resolvedBy) throw Object.assign(new Error('An operator id is required.'), { statusCode: 400 });
+      if (!String(note || '').trim()) throw Object.assign(new Error('A note explaining the decision is required.'), { statusCode: 400 });
+      const item = state.reconciliationItems.find((candidate) => candidate.id === id);
+      if (!item) throw Object.assign(new Error('Reconciliation item not found.'), { statusCode: 404 });
+      if (item.status !== 'open') return { id, alreadyClosed: true, status: item.status };
+      Object.assign(item, { status: resolution, resolvedAt: new Date().toISOString(), resolvedBy, detail: { ...item.detail, resolutionNote: String(note).trim().slice(0, 500) } });
+      save();
+      return { id, alreadyClosed: false, status: resolution };
+    },
+    rebuildWallet(userId) {
+      userId = requireUserId(userId);
+      const current = wallet(userId);
+      if (!current) return null;
+      const entries = state.ledger.filter((entry) => entry.walletId === current.id);
+      const open = state.bets.filter((bet) => bet.userId === userId && OPEN_BET.has(bet.status)).reduce((sum, bet) => sum + bet.stakeMinor, 0);
+      const reserved = state.chapaPaymentIntents.filter((intent) => intent.userId === userId && intent.direction === 'withdrawal' && intent.fundsReserved).reduce((sum, intent) => sum + Number(intent.amountMinor), 0);
+      return { cached: { availableMinor: current.balanceMinor, heldMinor: current.heldMinor }, ledger: { availableMinor: current.openingBalanceMinor + entries.reduce((sum, entry) => sum + entry.amountMinor, 0), heldMinor: open + reserved } };
+    },
+    verifyLedger() {
+      const walletMismatches = state.wallets.filter((item) => { const rebuilt = this.rebuildWallet(item.userId); return rebuilt && (rebuilt.cached.availableMinor !== rebuilt.ledger.availableMinor || rebuilt.cached.heldMinor !== rebuilt.ledger.heldMinor); }).map((item) => ({ id: item.id }));
+      return { ok: walletMismatches.length === 0, walletMismatches, unbalancedTransactions: [], accountMismatches: [], chainBreaks: [], stateDrift: [] };
+    },
+    ledgerSelfCheck() { return this.verifyLedger(); },
+    listSquads(userId) {
+      userId = requireUserId(userId);
       return state.squads
         .filter((squad) => squad.visibility === 'public' || state.squadMembers.some((member) => member.squadId === squad.id && member.userId === userId))
         .map((squad) => ({ ...squad, memberCount: state.squadMembers.filter((member) => member.squadId === squad.id).length, viewerRole: state.squadMembers.find((member) => member.squadId === squad.id && member.userId === userId)?.role || null }));
     },
     squad(id) { return state.squads.find((squad) => squad.id === id) || null; },
-    squadMembership(squadId, userId) { return state.squadMembers.find((member) => member.squadId === squadId && member.userId === userId) || null; },
+    squadMembership(squadId, userId) { userId = requireUserId(userId); return state.squadMembers.find((member) => member.squadId === squadId && member.userId === userId) || null; },
     createSquad({ id, ownerId, name, description, visibility, avatarUrl, positionSharingMode, createdAt }) {
+      ownerId = requireUserId(ownerId);
       const squad = { id, ownerId, name, description: description || '', visibility, avatarUrl: avatarUrl || null, positionSharingMode: positionSharingMode || 'all', createdAt, updatedAt: createdAt };
       state.squads.unshift(squad);
       state.squadMembers.push({ squadId: id, userId: ownerId, role: 'owner', createdAt });
@@ -152,6 +334,7 @@ export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE 
         .map((member) => { const memberUser = state.users.find((item) => item.id === member.userId); return { ...member, name: memberUser?.name || 'Rovva player', email: memberUser?.email || null }; });
     },
     addSquadMember(squadId, userId, role = 'member') {
+      userId = requireUserId(userId);
       if (!state.squadMembers.some((member) => member.squadId === squadId && member.userId === userId)) {
         state.squadMembers.push({ squadId, userId, role, createdAt: new Date().toISOString() });
         save();
@@ -159,14 +342,17 @@ export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE 
       return this.squadMembership(squadId, userId);
     },
     updateSquadMemberRole(squadId, userId, role) {
+      userId = requireUserId(userId);
       const member = state.squadMembers.find((item) => item.squadId === squadId && item.userId === userId);
       if (member) { member.role = role; save(); }
       return member || null;
     },
     removeSquadMember(squadId, userId) {
+      userId = requireUserId(userId);
       state.squadMembers = state.squadMembers.filter((member) => !(member.squadId === squadId && member.userId === userId));
       save();
     },
+    // Squad chat is cursor based, like match chat: `after` returns only newer posts, otherwise the latest `limit`.
     listSquadPosts(squadId, { after = 0, limit = 50 } = {}) {
       const all = state.squadPosts
         .map((post, index) => ({ ...post, seq: post.seq ?? index + 1 }))
@@ -176,6 +362,7 @@ export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE 
       return page.map((post) => ({ ...post, name: state.users.find((user) => user.id === post.userId)?.name || 'Rovva player' }));
     },
     createSquadPost({ id, squadId, userId, betId = null, body, translations = null, createdAt }) {
+      userId = requireUserId(userId);
       const seq = state.squadPosts.reduce((max, post, index) => Math.max(max, post.seq ?? index + 1), 0) + 1;
       const post = { id, seq, squadId, userId, betId, body, translations, createdAt };
       state.squadPosts.push(post);
@@ -189,6 +376,7 @@ export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE 
       return page.map((message) => ({ ...message, name: message.authorName || state.users.find((user) => user.id === message.userId)?.name || 'Rovva player', synthetic: Boolean(state.users.find((user) => user.id === message.userId)?.isSynthetic) }));
     },
     createMatchChatMessage({ id, eventId, userId, authorName = null, body, kind = 'user', betId = null, translations = null, createdAt }) {
+      userId = requireUserId(userId);
       const seq = state.matchChatMessages.reduce((max, message) => Math.max(max, message.seq), 0) + 1;
       const message = { seq, id, eventId, userId, authorName, body, kind, betId, translations, createdAt };
       state.matchChatMessages.push(message);
@@ -211,6 +399,7 @@ export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE 
     },
     // Keeps simulated bettors funded; a normal ledger credit so wallets still reconcile (opening balance + ledger = balance).
     creditSyntheticWallet(userId, amountMinor, { id, createdAt = new Date().toISOString() } = {}) {
+      userId = requireUserId(userId);
       const target = state.wallets.find((wallet) => wallet.userId === userId && state.users.find((user) => user.id === userId)?.isSynthetic);
       if (!target || !(amountMinor > 0)) return null;
       target.balanceMinor += amountMinor;
@@ -262,6 +451,7 @@ export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE 
     },
     squadInviteByCode(code) { return state.squadInvites.find((invite) => invite.code === code) || null; },
     acceptSquadInvite(code, userId) {
+      userId = requireUserId(userId);
       const invite = state.squadInvites.find((item) => item.code === code);
       if (!invite) throw Object.assign(new Error('Invite not found.'), { statusCode: 404 });
       if (invite.status !== 'pending') throw Object.assign(new Error('Invite is no longer valid.'), { statusCode: 409 });

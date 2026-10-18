@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { Readable } from 'node:stream';
 import { createDevelopmentStore } from '../server/store.js';
 import { createRovvaRequestHandler } from '../server/index.js';
 import { createSimulation } from '../server/sim/engine.js';
@@ -23,15 +24,21 @@ test('squad chat is cursor based: latest page first, then only newer posts', asy
 });
 
 test('the squad chat route returns a cursor and honours it', async () => {
-  const handler = createRovvaRequestHandler({ store: createDevelopmentStore({ persist: false }) });
-  const invoke = createInvoker(handler);
-  for (const text of ['one', 'two', 'three']) assert.equal((await invoke('POST', '/api/squads/demo-squad/chat', { body: { body: text } })).status, 201);
+  const handler = createRovvaRequestHandler({ store: createDevelopmentStore({ persist: false }), authenticate: async () => ({ id: 'demo-user' }) });
+  const invoke = async (method, url, body) => {
+    const req = Readable.from(body ? [JSON.stringify(body)] : []);
+    Object.assign(req, { method, url, headers: {} });
+    let status, payload = '';
+    await handler(req, { writeHead(code) { status = code; }, end(value = '') { payload = String(value); } });
+    return { status, body: JSON.parse(payload || '{}') };
+  };
+  for (const text of ['one', 'two', 'three']) assert.equal((await invoke('POST', '/api/squads/demo-squad/chat', { body: text })).status, 201);
   const first = await invoke('GET', '/api/squads/demo-squad/chat?limit=2');
   assert.deepEqual(first.body.messages.map((message) => message.body), ['two', 'three']);
   assert.equal(first.body.cursor, first.body.messages[1].seq);
   const none = await invoke('GET', `/api/squads/demo-squad/chat?after=${first.body.cursor}`);
   assert.deepEqual(none.body.messages, []);
-  await invoke('POST', '/api/squads/demo-squad/chat', { body: { body: 'four' } });
+  await invoke('POST', '/api/squads/demo-squad/chat', { body: 'four' });
   assert.deepEqual((await invoke('GET', `/api/squads/demo-squad/chat?after=${first.body.cursor}`)).body.messages.map((message) => message.body), ['four']);
 });
 

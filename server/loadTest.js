@@ -64,7 +64,7 @@ async function main() {
   // ---- setup ---------------------------------------------------------------
   const purged = await store.purgeSyntheticUsers();
   console.log(`Cleared ${purged.users} earlier simulated users.`);
-  const userId = (index) => `sim-9${String(index).padStart(4, '0')}`;
+  const userId = (index) => `sim:9${String(index).padStart(4, '0')}`;
   const people = generatePopulation({ count: settings.users, seed: settings.seed }).map((person, index) => ({ ...person, id: userId(index + 1) }));
   for (let i = 0; i < people.length; i += 25) await Promise.all(people.slice(i, i + 25).map((person) => store.ensureSyntheticUser({ id: person.id, name: person.name, persona: person.persona })));
   const events = (await invoke('GET', '/api/events?view=list')).body.events;

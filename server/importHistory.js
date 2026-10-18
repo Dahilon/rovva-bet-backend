@@ -10,6 +10,19 @@ const bookmakers = (args.bookmakers || 'pinnacle,bet365,draftkings').split(',');
 const sports = (args.sports || '10,11,12').split(',').map(Number);
 const count = Number(args.limit || 10);
 if (!Number.isSafeInteger(count) || count < 1 || count > 100) throw new Error('limit must be between 1 and 100');
+const maxFixtureWindowMs = 47 * 60 * 60 * 1000;
+
+function fixtureWindows(from, to) {
+  const start = Date.parse(from);
+  const end = Date.parse(to);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) throw new Error('from/to must be valid ISO timestamps with to after from');
+  const windows = [];
+  for (let cursor = start; cursor < end; cursor += maxFixtureWindowMs) {
+    const windowEnd = Math.min(end, cursor + maxFixtureWindowMs);
+    windows.push({ from: new Date(cursor).toISOString(), to: new Date(windowEnd).toISOString() });
+  }
+  return windows;
+}
 const report = { startedAt: new Date().toISOString(), provider: provider.id, fixtures: [], errors: [] };
 try {
   const definitions = await provider.getCatalogue('markets');
@@ -17,9 +30,19 @@ try {
   await provider.getCatalogue('bookmakers');
   const to = args.to || new Date(Date.now() - 86400000).toISOString().slice(0, 19) + 'Z';
   const from = args.from || new Date(Date.parse(to) - 7 * 86400000).toISOString().slice(0, 19) + 'Z';
+  const windows = fixtureWindows(from, to);
   for (const sportId of sports) {
-    const fixtures = await provider.getFixtures({ sportId, from, to, statusId: 2, ...(args.tournament ? { tournamentId: Number(args.tournament) } : {}) });
-    if (!Array.isArray(fixtures)) throw new Error('Invalid fixture response');
+    const fixturesById = new Map();
+    for (const window of windows) {
+      // Do not filter finished fixtures by hasOdds here. OddsPapi can report
+      // hasOdds=false after a match finishes even when historical-odds still
+      // contains a complete archive. The bookmaker filter belongs on the
+      // historical-odds request below, where it actually selects the quotes.
+      const fixtures = await provider.getFixtures({ sportId, ...window, statusId: 2, ...(args.tournament ? { tournamentId: Number(args.tournament) } : {}) });
+      if (!Array.isArray(fixtures)) throw new Error('Invalid fixture response');
+      for (const fixture of fixtures) fixturesById.set(String(fixture.fixtureId), fixture);
+    }
+    const fixtures = [...fixturesById.values()];
     const target = Math.ceil(count / sports.length);
     let imported = 0;
     // Prefer fixtures with explicit end times. No hasOdds filter: finished

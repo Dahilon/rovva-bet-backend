@@ -44,7 +44,7 @@ The frontend is connected to the backend for events, quotes, bet placement, wall
 
 `GET /api/events` is the frontend's provider-neutral event route. With `THE_ODDS_API_KEY` configured, it returns the current The Odds API soccer feed; without the key it falls back to deterministic demo fixtures. In both cases, odds are used for fake-money simulation only. Historical ingestion/replay remains available under `/api/sportsbook-feed/*` and is not silently mixed into the live event list.
 
-The browser refreshes visible markets every 10 seconds. The Odds API adapter caches its upstream response for 60 seconds by default (`ROVVA_ODDS_REFRESH_INTERVAL_MS`), so frequent browser refreshes do not each consume provider calls. In Odds API mode it keeps changed implied-probability observations in backend memory for the graph; these begin when the backend starts and are not a substitute for the provider's full historical odds feed. Quotes are checked against the latest odds the backend has observed before the fake-money bet is accepted.
+The browser refreshes visible markets every 10 seconds. The Odds API adapter caches its upstream response for 60 seconds by default (`ROVVA_ODDS_REFRESH_INTERVAL_MS`), so frequent browser refreshes do not each consume provider calls. In Odds API mode the ordinary event path saves observations for one complete bookmaker's 1X2 market to the development/PostgreSQL store; the graph can reload those observations after restart. They begin when Rovva collected the feed and are not the bookmaker's full historical archive. Quotes are checked against the latest cached odds from the same bookmaker before fake-money acceptance. This is not a production trading decision or live-feed freshness guarantee.
 
 ## External market data (read-only)
 
@@ -66,6 +66,21 @@ The real sportsbook feed is separate from the fake-money betting provider:
 - `GET /api/sportsbook-feed/snapshots?eventId=...` reads stored snapshots for replay/audit.
 
 This feed is read-only and `simulationOnly: true`; it never places a real wager. The existing mock sportsbook remains responsible for fake-money quotes, bet acceptance, wallet changes, and demo settlement until a licensed execution provider and compliance review exist.
+
+### SportsDataIO local provider probe
+
+SportsDataIO is configured separately with `SPORTSDATAIO_API_KEY` in this backend's ignored `.env`. Requests use the `Ocp-Apim-Subscription-Key` header. The opt-in routes under `/api/dev/sportsdataio/*` are read-only, local-development probes; enable them with `ROVVA_ENABLE_SPORTSDATAIO_DEV=1`. They return provider data for inspection only and do not populate `/api/events`, write odds snapshots, create quotes, or replace The Odds API. The free-trial feed may be scrambled and account coverage is endpoint/league-specific; do not label its responses as production/live data.
+
+Probe examples after starting the backend:
+
+```text
+http://127.0.0.1:8787/api/dev/sportsdataio/soccer/games?competition=3&date=2025-11-04
+http://127.0.0.1:8787/api/dev/sportsdataio/soccer/odds/events?competition=3&date=2025-11-04
+http://127.0.0.1:8787/api/dev/sportsdataio/soccer/odds/markets?competition=3&eventId=EVENT_ID
+http://127.0.0.1:8787/api/dev/sportsdataio/nfl/schedule?season=2026REG
+```
+
+The current key was verified against sport-specific soccer and NFL endpoints, but its Global Sports API request was denied. The Odds API remains the app's ordinary odds source. Its quota warning is an upstream credit limit, not evidence that the Rovva server crashed; restore credits or change the region/market selection before expecting those EPL prices to refresh.
 
 Polymarket history requires a CLOB outcome token ID as `marketId`. Optional query parameters are `interval` (default `max`), `start`, `end`, and `bucketSeconds`. Kalshi history requires `seriesTicker`, `start`, and `end`; `periodInterval` accepts 1, 60, or 1440 minutes. Timestamps are Unix seconds. Providers normalize prices into decimal probability values between 0 and 1; Kalshi values represent its YES contract, while Polymarket values represent the selected outcome token.
 
