@@ -1,6 +1,8 @@
 import fs from 'node:fs';
+import { matchSettlementReceipt, settlementConflict } from './settlementDelivery.js';
 import path from 'node:path';
 import { fromMinorUnits } from '../src/domain/money.js';
+import { FINGERPRINT_VERSION, OPERATION_KEY_PATTERN, normalizeBetScope } from './betOperations.js';
 
 function requireUserId(userId) {
   if (typeof userId !== 'string' || !userId.trim()) throw new TypeError('userId is required for user-owned store operations.');
@@ -12,7 +14,7 @@ export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE 
   const initial = {
     users: [{ id: 'demo-user', name: 'Demo Player', createdAt: '2026-09-27T12:00:00.000Z' }],
     wallets: [{ id: 'demo-wallet', userId: 'demo-user', currency: 'ETB', balanceMinor: 100000, heldMinor: 0, openingBalanceMinor: 100000 }],
-    quotes: [], bets: [], ledger: [], settlements: [],
+    quotes: [], bets: [], betOperations: [], ledger: [], settlements: [], settlementReceipts: [],
     squads: [{ id: 'demo-squad', ownerId: 'demo-user', name: 'Demo Squad', description: 'Seeded squad for the Skip Login demo path.', visibility: 'public', avatarUrl: null, positionSharingMode: 'all', createdAt: '2026-09-27T12:00:00.000Z', updatedAt: '2026-09-27T12:00:00.000Z' }],
     chapaPaymentIntents: [], reconciliationItems: [], webhookEvents: [], heldStakes: {},
     squadMembers: [{ squadId: 'demo-squad', userId: 'demo-user', role: 'owner', createdAt: '2026-09-27T12:00:00.000Z' }],
@@ -32,6 +34,24 @@ export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE 
     const found = state.wallets.find((item) => item.userId === requireUserId(userId)) || null;
     if (found && found.heldMinor == null) found.heldMinor = 0; // stores written before the held bucket existed
     return found;
+  };
+  const findOperation = (userId, operationKey, where) => {
+    const row = state.betOperations.find((item) => item.userId === userId && item.environment === where.environment && item.executionSource === where.executionSource && item.operationKey === operationKey);
+    if (row) return { ...row, bet: row.betId ? state.bets.find((bet) => bet.id === row.betId && bet.userId === userId) || null : null };
+    const legacy = state.bets.find((bet) => bet.userId === userId && bet.idempotencyKey === operationKey);
+    return legacy ? { operationKey, state: 'accepted', reasonCode: null, message: null, httpStatus: null, betId: legacy.id, requestFingerprint: legacy.requestFingerprint || null, fingerprintVersion: 0, createdAt: legacy.acceptedAt, resolvedAt: legacy.acceptedAt, bet: legacy } : null;
+  };
+  const recordDecision = ({ userId, scope, operationKey, state: decision, requestFingerprint, reasonCode, message, httpStatus, at }) => {
+    userId = requireUserId(userId);
+    if (!OPERATION_KEY_PATTERN.test(String(operationKey))) throw Object.assign(new Error('Invalid operation key.'), { statusCode: 400, code: 'invalid_operation_key' });
+    if (!reasonCode) throw new TypeError('A declined operation needs a stable reason code.');
+    const where = normalizeBetScope(scope);
+    const existing = findOperation(userId, operationKey, where);
+    if (existing) return { decision: existing, created: false };
+    const decidedAt = at || new Date().toISOString();
+    state.betOperations.push({ userId, environment: where.environment, executionSource: where.executionSource, operationKey, fingerprintVersion: FINGERPRINT_VERSION, requestFingerprint: requestFingerprint || null, state: decision, reasonCode, message: message || null, httpStatus: httpStatus || null, betId: null, createdAt: decidedAt, resolvedAt: decidedAt });
+    save();
+    return { decision: findOperation(userId, operationKey, where), created: true };
   };
   const OPEN_BET = new Set(['pending', 'accepted', 'live', 'under_review']);
   // The live wallet object (the replay corrects balances in place), with derived fields that behave like the PostgreSQL wallet
@@ -205,11 +225,22 @@ export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE 
     },
     addSettlement(settlement) { state.settlements.unshift(settlement); save(); return settlement; },
     addAuditEvent(event) { state.auditEvents.unshift(event); save(); return event; },
-    acceptBetTransaction({ bet, ledgerEntry, auditEvent }) {
+    // Decisions for one operation identity. This store runs one request at a time, so no extra locking is needed.
+    betOperation(userId, operationKey, scope) { return findOperation(requireUserId(userId), operationKey, normalizeBetScope(scope)); },
+    recordBetOperationRejection({ userId, scope, operationKey, requestFingerprint, reasonCode, message, httpStatus, at }) {
+      return recordDecision({ userId, scope, operationKey, state: 'rejected', requestFingerprint, reasonCode, message, httpStatus, at });
+    },
+    cancelBetOperation({ userId, scope, operationKey, reasonCode, message, at }) {
+      return recordDecision({ userId, scope, operationKey, state: 'cancelled', requestFingerprint: null, reasonCode, message, httpStatus: 409, at });
+    },
+    acceptBetTransaction({ bet, ledgerEntry, auditEvent, scope }) {
       const currentWallet = wallet(bet.userId);
+      const operationScope = normalizeBetScope(scope);
+      const prior = findOperation(bet.userId, bet.idempotencyKey, operationScope);
+      if (prior && prior.state !== 'accepted') return { duplicate: false, declined: prior };
       const duplicate = state.bets.find((item) => item.userId === bet.userId && item.idempotencyKey === bet.idempotencyKey);
       if (duplicate) {
-        if (duplicate.requestFingerprint && duplicate.requestFingerprint !== bet.requestFingerprint) throw Object.assign(new Error('This idempotency key was already used for a different bet.'), { statusCode: 409 });
+        if (duplicate.requestFingerprint && duplicate.requestFingerprint !== bet.requestFingerprint) throw Object.assign(new Error('This idempotency key was already used for a different bet.'), { statusCode: 409, code: 'idempotency_conflict' });
         return { duplicate: true, bet: duplicate, ledgerEntry: state.ledger.find((entry) => entry.betId === duplicate.id) || null, balanceMinor: currentWallet?.balanceMinor };
       }
       if (!currentWallet || currentWallet.balanceMinor < bet.stakeMinor) throw new Error('Insufficient demo balance.');
@@ -222,14 +253,25 @@ export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE 
       state.bets.unshift(bet);
       state.ledger.unshift(nextLedgerEntry);
       state.auditEvents.unshift(auditEvent);
+      if (OPERATION_KEY_PATTERN.test(bet.idempotencyKey)) state.betOperations.push({ userId: bet.userId, environment: operationScope.environment, executionSource: operationScope.executionSource, operationKey: bet.idempotencyKey, fingerprintVersion: FINGERPRINT_VERSION, requestFingerprint: bet.requestFingerprint || null, state: 'accepted', reasonCode: null, message: null, httpStatus: null, betId: bet.id, createdAt: bet.acceptedAt, resolvedAt: bet.acceptedAt });
       save();
       return { duplicate: false, bet, ledgerEntry: nextLedgerEntry, balanceMinor: currentWallet.balanceMinor };
     },
-    settleBetTransaction({ bet, settlement, ledgerEntry, auditEvent }) {
+    settlementReceipt(userId, betId, delivery) {
+      requireUserId(userId);
+      const row = state.settlementReceipts.find(item => item.userId === userId && item.betId === betId && item.environment === delivery.environment && item.source === delivery.source && item.sourceResultId === delivery.sourceResultId);
+      return matchSettlementReceipt(row, delivery);
+    },
+    settleBetTransaction({ bet, settlement, ledgerEntry, auditEvent, delivery }) {
       const currentWallet = wallet(bet.userId);
-      const current = state.bets.find((item) => item.id === bet.id);
+      const current = state.bets.find((item) => item.id === bet.id && item.userId === bet.userId);
       if (!current) throw new Error('Bet not found.');
-      if (state.settlements.some((item) => item.betId === bet.id && item.result !== 'corrected')) throw new Error('Bet has already been settled.');
+      const previous = state.settlementReceipts.find(item => item.betId === bet.id);
+      if (delivery && previous) {
+        if (previous.environment !== delivery.environment || previous.source !== delivery.source || previous.sourceResultId !== delivery.sourceResultId) throw settlementConflict();
+        return matchSettlementReceipt(previous, delivery);
+      }
+      if (state.settlements.some((item) => item.betId === bet.id && item.result !== 'corrected')) throw settlementConflict();
       const balanceAfterMinor = currentWallet.balanceMinor + settlement.creditMinor;
       if (balanceAfterMinor < 0) throw new Error('Settlement would make the wallet negative.');
       if (settlement.result !== 'corrected' && state.heldStakes[bet.id] != null) { currentWallet.heldMinor -= state.heldStakes[bet.id]; delete state.heldStakes[bet.id]; }
@@ -239,8 +281,13 @@ export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE 
       state.settlements.unshift(settlement);
       if (nextLedgerEntry) state.ledger.unshift(nextLedgerEntry);
       state.auditEvents.unshift(auditEvent);
+      const receipt = { bet, settlement, ledgerEntry: nextLedgerEntry, balanceMinor: currentWallet.balanceMinor };
+      if (delivery) {
+        receipt.delivery = { sourceResultId: delivery.sourceResultId, resultVersion: delivery.version, source: delivery.source, environment: delivery.environment };
+        state.settlementReceipts.push({ ...delivery, userId: bet.userId, betId: bet.id, receipt: structuredClone(receipt) });
+      }
       save();
-      return { bet, settlement, ledgerEntry: nextLedgerEntry, balanceMinor: currentWallet.balanceMinor };
+      return { ...receipt, duplicate: false };
     },
     serializeWallet(userId) {
       userId = requireUserId(userId);
