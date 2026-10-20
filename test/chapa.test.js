@@ -56,7 +56,7 @@ test('deposit initialization sends ETB test checkout fields and only accepts tru
   assert.equal(result.providerReference, 'provider-ref');
   assert.equal(request.url, 'https://api.chapa.global/v2/payments/hosted');
   assert.equal(request.options.headers.Authorization, 'Bearer CHAPA_TEST_PRIV_unit-test-key');
-  assert.equal(request.body.amount, 1250);
+  assert.equal(request.body.amount, 12.5);
   assert.equal(request.body.currency, 'ETB');
   assert.equal(request.body.merchant_reference, 'ref/with spaces');
   assert.equal(request.body.customer.last_name, 'Test User');
@@ -65,11 +65,11 @@ test('deposit initialization sends ETB test checkout fields and only accepts tru
   await assert.rejects(initializeChapaDeposit({ amount: 1, txRef: 'x', fetchImpl: async () => jsonResponse({ status: 'success', data: { checkout_url: 'https://evil.example/pay' } }) }), /trusted hosted checkout URL/);
 });
 
-test('deposit verification preserves failed/pending outcomes and normalizes verified amount', async () => {
+test('deposit verification preserves failed/pending outcomes and ETB major-unit amounts', async () => {
   useTestConfig();
-  const failed = await verifyChapaDeposit('deposit-failed', { fetchImpl: async (url) => { assert.equal(url, 'https://api.chapa.global/v2/payments/deposit-failed/verify'); return jsonResponse({ status: 'success', data: { status: 'failed', amount: 1000, currency: 'ETB', merchant_reference: 'local-ref', chapa_reference: 'deposit-failed' } }); } });
+  const failed = await verifyChapaDeposit('deposit-failed', { fetchImpl: async (url) => { assert.equal(url, 'https://api.chapa.global/v2/payments/deposit-failed/verify'); return jsonResponse({ status: 'success', data: { status: 'failed', amount: 10, currency: 'ETB', merchant_reference: 'local-ref', chapa_reference: 'deposit-failed' } }); } });
   assert.deepEqual(failed, { status: 'failed', amount: 10, currency: 'ETB', mode: '', merchantReference: 'local-ref', providerReference: 'deposit-failed' });
-  const pending = await verifyChapaDeposit('deposit-pending', { fetchImpl: async () => jsonResponse({ status: 'success', data: { status: 'pending', amount: '1000', currency: 'ETB', chapa_reference: 'r' } }) });
+  const pending = await verifyChapaDeposit('deposit-pending', { fetchImpl: async () => jsonResponse({ status: 'success', data: { status: 'pending', amount: '10', currency: 'ETB', chapa_reference: 'r' } }) });
   assert.equal(pending.status, 'pending');
   assert.equal(pending.amount, 10);
   assert.equal(pending.providerReference, 'r');
