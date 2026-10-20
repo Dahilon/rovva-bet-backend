@@ -2,6 +2,7 @@
 // These are the race conditions the load harness (npm run load) found; they must stay fixed.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import pg from 'pg';
 import { migratePostgres } from '../server/database.js';
 import { createPostgresStore } from '../server/postgresStore.js';
@@ -23,7 +24,7 @@ async function setup() {
   const events = (await invoke('GET', '/api/events?view=list')).body.events.filter((event) => event.odds?.home);
   return { store, invoke, pool, events, close: async () => { delete process.env.ROVVA_SIMULATION; await pool.end(); await store.close(); } };
 }
-const newUser = async (store, label) => { const id = `sim-8${String(Date.now()).slice(-6)}${Math.floor(Math.random() * 90 + 10)}`; await store.ensureSyntheticUser({ id, name: `${label}_${id}`, persona: {} }); return id; };
+const newUser = async (store, label) => { const id = `sim:${randomUUID()}`; await store.ensureSyntheticUser({ id, name: `${label}_${id}`, persona: {} }); return id; };
 
 test('simultaneous first quotes for the same match do not fail', { skip }, async () => {
   const { store, invoke, pool, events, close } = await setup();
