@@ -71,8 +71,9 @@ export async function initializeChapaDeposit({ amount, email, firstName, lastNam
     if (parsedReturnUrl.protocol === 'https:') secureReturnUrl = parsedReturnUrl.toString();
   } catch {}
   const body = {
-    // Chapa v2 represents monetary amounts in minor units (cents/santim).
-    amount: Math.round(Number(amount) * 100),
+    // Chapa v2 payment amounts are expressed in the currency's major unit
+    // (e.g. 100 means ETB 100), matching its hosted-payment examples.
+    amount: Number(Number(amount).toFixed(2)),
     currency: 'ETB',
     merchant_reference: txRef,
     customer: {
@@ -100,7 +101,7 @@ export async function verifyChapaDeposit(reference, { fetchImpl = fetch } = {}) 
   const data = payload.data || {};
   return {
     status: normalizeStatus(data.status || payload.status),
-    amount: data.amount == null ? NaN : Number(data.amount) / 100,
+    amount: data.amount == null ? NaN : Number(data.amount),
     currency: String(data.currency || ''),
     mode: String(data.mode || ''),
     merchantReference: String(data.merchant_reference || ''),
