@@ -31,7 +31,7 @@ test('a refund webhook parks the deposit, blocks that user\'s withdrawals, and a
   try {
     const a = await user(); const b = await user();
     const deposit = await intent(a, 'deposit', 2000);
-    await store.completeChapaIntent({ txRef: deposit.txRef, userId: a, status: 'success', providerReference: 'p', ledgerId: `TX-${randomUUID()}`, description: 'deposit', createdAt: new Date().toISOString() });
+    await store.completeChapaIntent({ txRef: deposit.txRef, userId: a, status: 'success', providerReference: `fixture-${randomUUID()}`, ledgerId: `TX-${randomUUID()}`, description: 'deposit', createdAt: new Date().toISOString() });
     const before = await store.wallet(a);
     assert.equal(before.availableMinor, 102000);
 
