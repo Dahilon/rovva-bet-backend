@@ -2,6 +2,9 @@ const is = (method, expected) => method === expected;
 const match = (path, pattern) => pattern.test(path);
 
 const accountRoutes = [
+  (method, path) => is(method, 'GET') && /^\/api\/bet-operations\/[^/]+$/.test(path),
+  (method, path) => is(method, 'POST') && /^\/api\/bet-operations\/[^/]+\/cancel$/.test(path),
+  (method, path) => ['GET', 'POST'].includes(method) && /^\/api\/wallet\/simulation\/payments(?:\/[^/]+(?:\/resolve)?)?$/.test(path),
   (method, path) => is(method, 'GET') && path === '/api/auth/me',
   (method, path) => is(method, 'POST') && path === '/api/quotes',
   (method, path) => ['GET', 'POST'].includes(method) && path === '/api/bets',
