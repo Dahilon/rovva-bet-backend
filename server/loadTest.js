@@ -125,7 +125,7 @@ async function main() {
   const spendOutcome = ['home', 'draw', 'away'].find((key) => spendEvent.odds[key]);
   const attempts = await withDeadline('double-spend scenario', Promise.all(Array.from({ length: 60 }, async (_, index) => {
     const quote = await timed('double-spend quote', 'POST', '/api/quotes', { userId: spender, body: { eventId: spendEvent.id, outcome: spendOutcome } });
-    return timed('double-spend bet', 'POST', '/api/bets', { userId: spender, headers: { 'idempotency-key': `spend-${index}` }, body: { eventId: spendEvent.id, outcome: spendOutcome, quoteId: quote.body.quote.id, stake: 50 } });
+    return timed('double-spend bet', 'POST', '/api/bets', { userId: spender, headers: { 'idempotency-key': `spend-attempt-${index}` }, body: { eventId: spendEvent.id, outcome: spendOutcome, quoteId: quote.body.quote.id, stake: 50 } });
   })));
   const accepted = attempts.filter((response) => response.status === 201).length;
   const wallet = (await monitor.query('SELECT balance_minor::bigint AS balance FROM wallets WHERE user_id = $1', [spender])).rows[0];
