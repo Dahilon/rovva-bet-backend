@@ -1,5 +1,7 @@
 import { Pool } from 'pg';
+import { matchSettlementReceipt, settlementConflict } from './settlementDelivery.js';
 import { fromMinorUnits } from '../src/domain/money.js';
+import { FINGERPRINT_VERSION, OPERATION_KEY_PATTERN, normalizeBetScope } from './betOperations.js';
 import {
   assertNoOpenReconciliation, canTransition, devFund, ensureWallet, finishWebhook, flagForReconciliation, getTransaction, listReconciliationItems, listUserLedger, resolveReconciliationItem, openReconciliationItem, openTransaction,
   postImmediate, readWallet, rebuildWalletFromLedger, recordWebhook, transition, verifyLedger, ledgerSelfCheck, TX_KIND, TX_STATE,
@@ -35,6 +37,30 @@ function mapBet(row) {
   };
 }
 
+const BET_COLUMNS = `bets.id, bets.user_id AS "userId", bets.event_id AS "eventId", bets.quote_id AS "quoteId", bets.provider_bet_id AS "providerBetId", bets.idempotency_key AS "idempotencyKey", bets.request_fingerprint AS "requestFingerprint", bets.outcome, bets.market_id AS "marketId", bets.selection_id AS "selectionId", bets.market_type AS "marketType", bets.period, bets.line, bets.selection_label AS "selectionLabel", bets.odds, bets.stake_minor, bets.potential_return_minor, bets.status, bets.accepted_at, bets.updated_at, bets.settled_at, bets.settlement_reason, (SELECT credit_minor FROM settlements WHERE bet_id = bets.id AND result = 'cashed_out' ORDER BY created_at DESC LIMIT 1) AS "returnedAmountMinor"`;
+const OPERATION_COLUMNS = `operation_key AS "operationKey", state, reason_code AS "reasonCode", message, http_status AS "httpStatus", bet_id AS "betId", request_fingerprint AS "requestFingerprint", fingerprint_version AS "fingerprintVersion", created_at AS "createdAt", resolved_at AS "resolvedAt"`;
+
+// Acceptance, rejection and cancellation of one operation all take these same two locks, in this order,
+// so exactly one terminal decision can ever be written for a fully scoped operation identity.
+async function lockBetOperation(client, userId, scope, operationKey) {
+  await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`bet-key:${userId}:${operationKey}`]);
+  await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`bet-op:${userId}:${scope.environment}:${scope.executionSource}:${operationKey}`]);
+}
+
+// Owner-scoped, indexed lookup. Falls back to the bets unique index for tickets that predate the operations table.
+async function readBetOperation(client, userId, scope, operationKey) {
+  const found = await client.query(`SELECT ${OPERATION_COLUMNS} FROM bet_operations WHERE user_id = $1 AND environment = $2 AND execution_source = $3 AND operation_key = $4`, [userId, scope.environment, scope.executionSource, operationKey]);
+  const row = found.rows[0];
+  if (row) {
+    const decision = { ...row, httpStatus: row.httpStatus == null ? null : Number(row.httpStatus), fingerprintVersion: Number(row.fingerprintVersion), bet: null };
+    if (row.betId) decision.bet = mapBet((await client.query(`SELECT ${BET_COLUMNS} FROM bets WHERE id = $1 AND user_id = $2`, [row.betId, userId])).rows[0]);
+    return decision;
+  }
+  const legacy = mapBet((await client.query(`SELECT ${BET_COLUMNS} FROM bets WHERE user_id = $1 AND idempotency_key = $2`, [userId, operationKey])).rows[0]);
+  if (!legacy) return null;
+  return { operationKey, state: 'accepted', reasonCode: null, message: null, httpStatus: null, betId: legacy.id, requestFingerprint: legacy.requestFingerprint, fingerprintVersion: 0, createdAt: legacy.acceptedAt, resolvedAt: legacy.acceptedAt, bet: legacy };
+}
+
 function mapLedger(row) {
   if (!row) return null;
   return { ...row, amountMinor: Number(row.amount_minor), balanceAfterMinor: Number(row.balance_after_minor), createdAt: row.created_at };
@@ -57,6 +83,23 @@ export function createPostgresStore({ connectionString = process.env.DATABASE_UR
     try { await client.query('BEGIN'); const result = await work(client); await client.query('COMMIT'); return result; }
     catch (error) { try { await client.query('ROLLBACK'); } catch { /* connection already gone */ } throw error; }
     finally { client.release(); }
+  };
+  // Writes a rejected/cancelled decision only if nothing is decided yet, under the same locks acceptance takes.
+  // Returns { decision, created }: when a ticket was accepted first, decision is that accepted operation and created is false.
+  const recordBetOperationDecision = async ({ userId, scope, operationKey, state, requestFingerprint, reasonCode, message, httpStatus, at }) => {
+    userId = requireUserId(userId);
+    if (!OPERATION_KEY_PATTERN.test(String(operationKey))) throw Object.assign(new Error('Invalid operation key.'), { statusCode: 400, code: 'invalid_operation_key' });
+    if (!reasonCode) throw new TypeError('A declined operation needs a stable reason code.');
+    const operationScope = normalizeBetScope(scope);
+    return withTransaction(async (client) => {
+      await lockBetOperation(client, userId, operationScope, operationKey);
+      const existing = await readBetOperation(client, userId, operationScope, operationKey);
+      if (existing) return { decision: existing, created: false };
+      const decidedAt = at || new Date().toISOString();
+      await client.query(`INSERT INTO bet_operations (user_id, environment, execution_source, operation_key, fingerprint_version, request_fingerprint, state, reason_code, message, http_status, created_at, resolved_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$11)`,
+        [userId, operationScope.environment, operationScope.executionSource, operationKey, FINGERPRINT_VERSION, requestFingerprint || null, state, reasonCode, message || null, httpStatus || null, decidedAt]);
+      return { decision: await readBetOperation(client, userId, operationScope, operationKey), created: true };
+    });
   };
   return {
     async close() { if (typeof db.end === 'function') await db.end(); },
@@ -341,16 +384,34 @@ export function createPostgresStore({ connectionString = process.env.DATABASE_UR
     async verifyLedger() { return verifyLedger(db); },
     async ledgerSelfCheck(options) { return ledgerSelfCheck(db, options); },
     async rebuildWallet(userId) { userId = requireUserId(userId); const wallet = await readWallet(db, userId); return wallet ? { cached: { availableMinor: wallet.availableMinor, heldMinor: wallet.heldMinor }, ledger: await rebuildWalletFromLedger(db, wallet.id) } : null; },
-    async acceptBetTransaction({ bet, ledgerEntry, auditEvent }) {
+    async betOperation(userId, operationKey, scope) {
+      userId = requireUserId(userId);
+      return readBetOperation(db, userId, normalizeBetScope(scope), operationKey);
+    },
+    // Records a definitive rejection unless a decision already exists. Returns the decision that is now final,
+    // which is the accepted ticket's if another request got there first.
+    async recordBetOperationRejection({ userId, scope, operationKey, requestFingerprint, reasonCode, message, httpStatus, at }) {
+      return recordBetOperationDecision({ userId, scope, operationKey, state: 'rejected', requestFingerprint, reasonCode, message, httpStatus, at });
+    },
+    // Abandons an unresolved placement attempt. An accepted ticket is returned unchanged; nothing is refunded or voided here.
+    // Cancelling a key that was never submitted records a tombstone so that key can never be accepted later.
+    async cancelBetOperation({ userId, scope, operationKey, reasonCode, message, at }) {
+      return recordBetOperationDecision({ userId, scope, operationKey, state: 'cancelled', requestFingerprint: null, reasonCode, message, httpStatus: 409, at });
+    },
+    async acceptBetTransaction({ bet, ledgerEntry, auditEvent, scope }) {
       requireUserId(bet.userId);
+      const operationScope = normalizeBetScope(scope);
       return withTransaction(async (client) => {
-        // Requests carrying the same idempotency key run one at a time, so a double tap gets the original bet back, not an error.
-        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`bet-key:${bet.userId}:${bet.idempotencyKey}`]);
+        // Requests carrying the same operation identity run one at a time, so a double tap gets the original bet back, not an error.
+        await lockBetOperation(client, bet.userId, operationScope, bet.idempotencyKey);
+        // A rejection or cancellation committed first is final: this request must not create a ticket.
+        const prior = await client.query(`SELECT ${OPERATION_COLUMNS} FROM bet_operations WHERE user_id = $1 AND environment = $2 AND execution_source = $3 AND operation_key = $4`, [bet.userId, operationScope.environment, operationScope.executionSource, bet.idempotencyKey]);
+        if (prior.rows[0] && prior.rows[0].state !== 'accepted') return { duplicate: false, declined: { ...prior.rows[0], httpStatus: prior.rows[0].httpStatus == null ? null : Number(prior.rows[0].httpStatus), bet: null } };
         const existing = await client.query('SELECT id, user_id AS "userId", event_id AS "eventId", quote_id AS "quoteId", provider_bet_id AS "providerBetId", idempotency_key AS "idempotencyKey", request_fingerprint AS "requestFingerprint", outcome, market_id AS "marketId", selection_id AS "selectionId", market_type AS "marketType", period, line, selection_label AS "selectionLabel", odds, stake_minor, potential_return_minor, status, accepted_at, updated_at, settled_at, settlement_reason FROM bets WHERE idempotency_key = $1 AND user_id = $2 FOR UPDATE', [bet.idempotencyKey, bet.userId]);
         if (existing.rows[0]) {
           const previous = mapBet(existing.rows[0]);
           const sameLegacyRequest = previous.eventId === bet.eventId && previous.outcome === bet.outcome && previous.quoteId === bet.quoteId && previous.stakeMinor === bet.stakeMinor && previous.marketId === bet.marketId && previous.selectionId === bet.selectionId;
-          if (previous.requestFingerprint ? previous.requestFingerprint !== bet.requestFingerprint : !sameLegacyRequest) throw Object.assign(new Error('This idempotency key was already used for a different bet.'), { statusCode: 409 });
+          if (previous.requestFingerprint ? previous.requestFingerprint !== bet.requestFingerprint : !sameLegacyRequest) throw Object.assign(new Error('This idempotency key was already used for a different bet.'), { statusCode: 409, code: 'idempotency_conflict' });
           // Read the balance on this transaction's own connection: asking the pool for another one while the pool is full of waiters would deadlock.
           const current = await readWallet(client, bet.userId);
           return { duplicate: true, bet: previous, ledgerEntry: null, balanceMinor: current?.availableMinor };
@@ -373,17 +434,33 @@ export function createPostgresStore({ connectionString = process.env.DATABASE_UR
         }
         const { id, action, entityId, createdAt, metadata, ...details } = auditEvent;
         await client.query('INSERT INTO audit_events (id, action, entity_id, created_at, metadata) VALUES ($1,$2,$3,$4,$5::jsonb)', [id, action, entityId, createdAt, JSON.stringify({ schemaVersion: 1, ...details, ...(metadata || {}) })]);
+        // The decision commits with the ticket and the stake posting, or none of them does.
+        if (OPERATION_KEY_PATTERN.test(bet.idempotencyKey)) {
+          await client.query(`INSERT INTO bet_operations (user_id, environment, execution_source, operation_key, fingerprint_version, request_fingerprint, state, bet_id, created_at, resolved_at) VALUES ($1,$2,$3,$4,$5,$6,'accepted',$7,$8,$8)`, [bet.userId, operationScope.environment, operationScope.executionSource, bet.idempotencyKey, FINGERPRINT_VERSION, bet.requestFingerprint, bet.id, acceptedAt]);
+        }
         const entry = posted.entries.find((candidate) => candidate.accountKind === 'user_available');
         return { duplicate: false, bet, ledgerEntry: { ...ledgerEntry, balanceAfterMinor: entry.balanceAfterMinor }, balanceMinor: entry.balanceAfterMinor };
       });
     },
-    async settleBetTransaction({ bet, settlement, ledgerEntry, auditEvent }) {
+    async settlementReceipt(userId, betId, delivery) {
+      requireUserId(userId);
+      const row = (await query('SELECT fingerprint, receipt FROM original_settlement_receipts WHERE user_id=$1 AND bet_id=$2 AND environment=$3 AND source=$4 AND source_result_id=$5', [userId, betId, delivery.environment, delivery.source, delivery.sourceResultId])).rows[0];
+      return matchSettlementReceipt(row, delivery);
+    },
+    async settleBetTransaction({ bet, settlement, ledgerEntry, auditEvent, delivery }) {
       requireUserId(bet.userId);
       return withTransaction(async (client) => {
-        const currentResult = await client.query('SELECT status, stake_minor FROM bets WHERE id = $1 FOR UPDATE', [bet.id]);
+        const currentResult = await client.query('SELECT status, stake_minor FROM bets WHERE id = $1 AND user_id = $2 FOR UPDATE', [bet.id, bet.userId]);
         if (!currentResult.rows[0]) throw new Error('Bet not found.');
+        if (delivery) {
+          const previous = (await client.query('SELECT fingerprint, receipt, environment, source, source_result_id FROM original_settlement_receipts WHERE bet_id=$1 AND user_id=$2', [bet.id, bet.userId])).rows[0];
+          if (previous) {
+            if (previous.environment !== delivery.environment || previous.source !== delivery.source || previous.source_result_id !== delivery.sourceResultId) throw settlementConflict();
+            return matchSettlementReceipt(previous, delivery);
+          }
+        }
         const alreadySettled = await client.query(`SELECT 1 FROM settlements WHERE bet_id = $1 AND result <> 'corrected' LIMIT 1`, [bet.id]);
-        if (alreadySettled.rows[0]) throw new Error('Bet has already been settled.');
+        if (alreadySettled.rows[0]) throw settlementConflict();
         const wallet = await client.query('SELECT id FROM wallets WHERE user_id = $1', [bet.userId]);
         const walletId = wallet.rows[0]?.id;
         if (!walletId) throw Object.assign(new Error('Wallet not found.'), { statusCode: 404 });
@@ -392,7 +469,10 @@ export function createPostgresStore({ connectionString = process.env.DATABASE_UR
         await client.query('INSERT INTO settlements (id,bet_id,result,credit_minor,reason,created_at) VALUES ($1,$2,$3,$4,$5,$6)', [settlement.id, bet.id, settlement.result, settlement.creditMinor, settlement.reason, settlement.createdAt]);
         // 1) the stake leaves held for the house (a correction never touches it: it was already released)
         if (settlement.result !== 'corrected') {
-          const stake = await client.query(`SELECT id, state FROM financial_transactions WHERE bet_id = $1 AND kind = 'bet_stake' ORDER BY created_at LIMIT 1`, [bet.id]);
+          const stake = await client.query(`SELECT id, state, amount_minor FROM financial_transactions WHERE bet_id = $1 AND kind = 'bet_stake' ORDER BY created_at`, [bet.id]);
+          if (delivery && (stake.rows.length !== 1 || stake.rows[0].state !== TX_STATE.HELD || Number(stake.rows[0].amount_minor) !== stakeMinor)) {
+            throw Object.assign(new Error('The original stake obligation does not match this ticket. Settlement needs review.'), { statusCode: 409, code: 'stake_hold_conflict' });
+          }
           if (stake.rows[0]?.state === TX_STATE.HELD) {
             await transition(client, stake.rows[0].id, TX_STATE.SUCCEEDED, {
               reason: `Bet ${settlement.result}`, createdAt: settlement.createdAt,
@@ -413,7 +493,12 @@ export function createPostgresStore({ connectionString = process.env.DATABASE_UR
         const { id, action, entityId, createdAt, metadata, ...details } = auditEvent;
         await client.query('INSERT INTO audit_events (id, action, entity_id, created_at, metadata) VALUES ($1,$2,$3,$4,$5::jsonb)', [id, action, entityId, createdAt, JSON.stringify({ schemaVersion: 1, ...details, ...(metadata || {}) })]);
         const wallets = await readWallet(client, bet.userId);
-        return { bet, settlement, ledgerEntry: ledgerEntry && postedEntry ? { ...ledgerEntry, balanceAfterMinor: postedEntry.balanceAfterMinor } : null, balanceMinor: wallets.availableMinor };
+        const receipt = { bet, settlement, ledgerEntry: ledgerEntry && postedEntry ? { ...ledgerEntry, balanceAfterMinor: postedEntry.balanceAfterMinor } : null, balanceMinor: wallets.availableMinor };
+        if (delivery) {
+          receipt.delivery = { sourceResultId: delivery.sourceResultId, resultVersion: delivery.version, source: delivery.source, environment: delivery.environment };
+          await client.query('INSERT INTO original_settlement_receipts (user_id,bet_id,environment,source,source_result_id,result_version,fingerprint_version,fingerprint,settlement_id,receipt,created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11)', [bet.userId, bet.id, delivery.environment, delivery.source, delivery.sourceResultId, delivery.version, delivery.fingerprintVersion, delivery.fingerprint, settlement.id, JSON.stringify(receipt), settlement.createdAt]);
+        }
+        return { ...receipt, duplicate: false };
       });
     },
     async listSquads(userId) {
@@ -532,6 +617,7 @@ export function createPostgresStore({ connectionString = process.env.DATABASE_UR
         await client.query(`DELETE FROM financial_transaction_events WHERE transaction_id IN (${syntheticTx})`);
         await client.query(`DELETE FROM chapa_payment_intents WHERE user_id IN (${synthetic})`);
         await client.query(`DELETE FROM financial_transactions WHERE user_id IN (${synthetic})`);
+        await client.query(`DELETE FROM bet_operations WHERE user_id IN (${synthetic})`);
         const bets = (await client.query(`DELETE FROM bets WHERE user_id IN (${synthetic})`)).rowCount;
         await client.query(`DELETE FROM ledger_accounts WHERE user_id IN (${synthetic})`);
         await client.query(`DELETE FROM wallets WHERE user_id IN (${synthetic})`);
