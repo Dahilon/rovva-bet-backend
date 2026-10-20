@@ -10,6 +10,7 @@
     "assets:import": "node --env-file-if-exists=.env server/importAssets.js",
     "replay": "node --env-file-if-exists=.env server/runReplay.js",
     "server": "node --env-file-if-exists=.env server/index.js",
+    "sim:payments": "node --env-file-if-exists=.env server/runPaymentSimulator.js",
     "sim:purge": "node --env-file-if-exists=.env server/sim/cli.js purge",
     "load": "node --env-file-if-exists=.env server/loadTest.js",
     "test:postgres": "node --env-file-if-exists=.env --test --test-concurrency=1 test/matchChat.postgres.test.js test/concurrency.postgres.test.js test/ledger.postgres.test.js test/ledgerMigration.postgres.test.js test/reconciliation.postgres.test.js",
