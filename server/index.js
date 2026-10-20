@@ -1,4 +1,8 @@
 import http from 'node:http';
+import { normalizeSettlementDelivery, settlementConflict } from './settlementDelivery.js';
+import pg from 'pg';
+import { createPaymentSimulator } from './paymentSimulator.js';
+import { CANCELLED_CODE, CONFLICT_CODE, DEFAULT_BET_SCOPE, REJECTION_CODES, assertOperationKey, publicOperation } from './betOperations.js';
 import zlib from 'node:zlib';
 import fs from 'node:fs';
 import { createTeamAssets } from './teamAssets.js';
@@ -120,6 +124,25 @@ function duplicateMatchesRequest(bet, request, fingerprint) {
 function forbidden(message) { return Object.assign(new Error(message), { statusCode: 403 }); }
 function notFound(message) { return Object.assign(new Error(message), { statusCode: 404 }); }
 
+// Only deliberate business refusals carry a reasonCode and are persisted as terminal decisions.
+// Timeouts, database failures and unrecognised provider errors stay unrecorded so a retry can still succeed.
+function betRejection(message, statusCode, reasonCode) { return Object.assign(new Error(message), { statusCode, reasonCode }); }
+function tagBetRefusal(error) {
+  if (!(error instanceof Error) || error.reasonCode) return error;
+  const message = String(error.message || '');
+  if (/^Insufficient demo balance/i.test(message)) error.reasonCode = REJECTION_CODES.insufficientFunds;
+  else if (/^Stake is (below|above) the/i.test(message)) error.reasonCode = REJECTION_CODES.stakeOutOfRange;
+  return error;
+}
+function tagProviderQuoteRefusal(error) {
+  if (!(error instanceof Error) || error.reasonCode) return error;
+  const message = String(error.message || '');
+  if (/odds changed|price changed/i.test(message)) { error.reasonCode = REJECTION_CODES.priceChanged; error.statusCode ||= 409; }
+  else if (/quote expired|expired/i.test(message)) { error.reasonCode = REJECTION_CODES.quoteExpired; error.statusCode ||= 409; }
+  else if (error.statusCode === 409 && /paused|unavailable|not available|suspended|closed/i.test(message)) error.reasonCode = REJECTION_CODES.marketUnavailable;
+  return error;
+}
+
 function validChapaWebhookSignature(req, rawBody, secret) {
   if (!secret) return false;
   const received = req.headers['x-chapa-signature'];
@@ -157,6 +180,12 @@ function createDefaultSportsbookProvider(store) {
 }
 
 export function createRovvaRequestHandler(options = {}) {
+  if (process.env.ROVVA_PAYMENT_SIMULATOR === '1' && !options.paymentSimulator &&
+      (options.store || options.replay || process.env.ROVVA_DB_MODE === 'json' || process.env.ROVVA_DATA_MODE === 'historical' || !process.env.DATABASE_URL || !new URL(process.env.DATABASE_URL).pathname.endsWith('_test'))) {
+    throw new Error('Payment simulator requires the default PostgreSQL store on an isolated _test database, without historical replay.');
+  }
+  const paymentSimulator = options.paymentSimulator || (process.env.ROVVA_PAYMENT_SIMULATOR === '1'
+    ? createPaymentSimulator({ pool: new pg.Pool({ connectionString: process.env.DATABASE_URL, allowExitOnIdle: true }) }) : null);
   const replay = options.replay || (process.env.ROVVA_DATA_MODE === 'historical' && !options.provider && !options.store ? createHistoricalReplay() : null);
   const store = options.store || replay?.store || createDefaultStore();
   const provider = options.provider || replay?.provider || createDefaultSportsbookProvider(store);
@@ -289,6 +318,16 @@ export function createRovvaRequestHandler(options = {}) {
       req.userId = principal?.userId;
       req.isAuthenticated = Boolean(principal);
       const userId = principal?.userId;
+      if (url.pathname.startsWith('/api/wallet/simulation/payments')) {
+        if (!paymentSimulator || principal?.kind !== 'development') return json(res, 403, { error: 'Internal payment simulation requires a development account and an enabled test backend.' });
+        const route = url.pathname.match(/^\/api\/wallet\/simulation\/payments(?:\/([^/]+)(\/resolve)?)?$/);
+        if (!route) return json(res, 404, { error: 'Not found.' });
+        const [, id, resolve] = route;
+        if (req.method === 'POST' && !id) return json(res, 200, await paymentSimulator.create(userId, await readBody(req)));
+        if (req.method === 'POST' && id && resolve) return json(res, 200, await paymentSimulator.resolve(userId, id, (await readBody(req)).outcome));
+        if (req.method === 'GET' && !resolve) return json(res, 200, id ? await paymentSimulator.get(userId, id) : await paymentSimulator.list(userId));
+        return json(res, 405, { error: 'Method not allowed.' });
+      }
       if (url.pathname.startsWith('/api/wallet/chapa/') && !chapa.isConfigured()) return json(res, 503, { error: 'Chapa test mode is not configured on the backend.' });
       if (req.method === 'GET' && url.pathname === '/api/wallet/chapa/banks') {
         const banks = await chapa.listBanks();
@@ -508,6 +547,40 @@ export function createRovvaRequestHandler(options = {}) {
         replayAuditContext = null;
         return json(res, 201, { quote });
       }
+      const betScope = { environment: process.env.ROVVA_ENVIRONMENT || DEFAULT_BET_SCOPE.environment, executionSource: replay ? 'historical_replay' : DEFAULT_BET_SCOPE.executionSource };
+      const operationResponse = (decision) => publicOperation(decision, publicBetWithAssets);
+      // Stable replay of a terminal decision. The caller has already verified ownership by looking it up under the principal.
+      const sendDecision = async (decision, { snapshot, fingerprint, requestId } = {}) => {
+        replayAuditContext = null;
+        if (decision.state === 'accepted') {
+          const bet = decision.bet;
+          if (fingerprint && bet && !duplicateMatchesRequest(bet, snapshot, fingerprint)) throw Object.assign(new Error('This idempotency key was already used for a different bet. Review the slip and submit with a new attempt.'), { statusCode: 409, code: CONFLICT_CODE });
+          try { await store.addAuditEvent({ id: idFactory('AUDIT'), action: 'bet.idempotent_replay', entityId: bet.id, userId: bet.userId, requestId, idempotencyKey: decision.operationKey, requestFingerprint: fingerprint, quoteId: bet.quoteId, createdAt: now() }); } catch { /* A retry still returns the original accepted receipt if diagnostics are unavailable. */ }
+          return json(res, 200, { duplicate: true, bet: publicBetWithAssets(bet), operation: operationResponse(decision), wallet: await store.serializeWallet(bet.userId) });
+        }
+        if (decision.state === 'rejected' && fingerprint && decision.requestFingerprint && decision.requestFingerprint !== fingerprint) throw Object.assign(new Error('This idempotency key was already used for a different bet. Review the slip and submit with a new attempt.'), { statusCode: 409, code: CONFLICT_CODE });
+        const code = decision.state === 'cancelled' ? 'operation_cancelled' : decision.reasonCode;
+        return json(res, decision.httpStatus || 409, { error: decision.message || 'This bet attempt was not accepted.', code, operation: operationResponse(decision) });
+      };
+      if (req.method === 'GET' && parts[0] === 'api' && parts[1] === 'bet-operations' && parts[2] && parts.length === 3) {
+        let operationKey;
+        try { operationKey = decodeURIComponent(parts[2]); }
+        catch { return json(res, 400, { error: 'Invalid operation key.' }); }
+        assertOperationKey(operationKey);
+        // Owner-scoped and indexed. No decision means not_seen: the original request may still be in flight, so it is never terminal.
+        const decision = await store.betOperation(userId, operationKey, betScope);
+        return json(res, 200, { operation: decision ? operationResponse(decision) : { operationKey, state: 'not_seen', terminal: false, reasonCode: null, betId: null } });
+      }
+      if (req.method === 'POST' && parts[0] === 'api' && parts[1] === 'bet-operations' && parts[2] && parts[3] === 'cancel' && parts.length === 4) {
+        let operationKey;
+        try { operationKey = decodeURIComponent(parts[2]); }
+        catch { return json(res, 400, { error: 'Invalid operation key.' }); }
+        assertOperationKey(operationKey);
+        // Abandons an unresolved placement attempt only. An accepted ticket is returned unchanged; nothing is refunded here.
+        const { decision, created } = await store.cancelBetOperation({ userId, scope: betScope, operationKey, reasonCode: CANCELLED_CODE, message: 'This placement attempt was cancelled before it was accepted.', at: now() });
+        if (created) { try { await store.addAuditEvent({ id: idFactory('AUDIT'), action: 'bet.operation_cancelled', entityId: operationKey, userId, idempotencyKey: operationKey, createdAt: now() }); } catch { /* The decision is already durable. */ } }
+        return json(res, 200, { operation: operationResponse(decision), cancelled: decision.state === 'cancelled' });
+      }
       if (req.method === 'POST' && url.pathname === '/api/bets') {
         const body = await readBody(req);
         replayAuditContext = { action: 'bet.rejected', entityId: body.quoteId || 'bet-request', userId, requestId: body.clientAttemptId || idFactory('REQ'), eventId: body.eventId, marketId: body.marketId || null, selectionId: body.selectionId || null, outcome: body.outcome, displayedSelection: body.displayedSelection || null, displayedOdds: body.displayedOdds ?? null, quoteId: body.quoteId || null };
@@ -515,43 +588,55 @@ export function createRovvaRequestHandler(options = {}) {
         if (body.idempotencyKey && headerKey && body.idempotencyKey !== headerKey) throw Object.assign(new Error('Body and header idempotency keys do not match.'), { statusCode: 400 });
         const idempotencyKey = body.idempotencyKey || headerKey;
         if (!idempotencyKey) throw Object.assign(new Error('Idempotency-Key is required.'), { statusCode: 400 });
+        assertOperationKey(idempotencyKey);
         const requestSnapshot = canonicalBetRequest(body);
         if (!Number.isSafeInteger(requestSnapshot.stakeMinor) || requestSnapshot.stakeMinor <= 0) throw Object.assign(new Error('Stake must be a positive amount.'), { statusCode: 422 });
         const requestFingerprint = betRequestFingerprint(requestSnapshot);
         replayAuditContext.idempotencyKey = idempotencyKey;
-        const bets = await store.bets(userId);
-        const duplicate = bets.find((bet) => bet.idempotencyKey === idempotencyKey);
-        if (duplicate) {
-          if (!duplicateMatchesRequest(duplicate, requestSnapshot, requestFingerprint)) throw Object.assign(new Error('This idempotency key was already used for a different bet. Review the slip and submit with a new attempt.'), { statusCode: 409 });
-          try { await store.addAuditEvent({ id: idFactory('AUDIT'), action: 'bet.idempotent_replay', entityId: duplicate.id, userId, requestId: replayAuditContext.requestId, idempotencyKey, requestFingerprint, quoteId: duplicate.quoteId, createdAt: now() }); } catch { /* A retry still returns the original accepted receipt if diagnostics are unavailable. */ }
+        const replayContext = { snapshot: requestSnapshot, fingerprint: requestFingerprint, requestId: replayAuditContext.requestId };
+        // A decision that already exists is always answered first, before any fresh quote validation, so it survives expiry and restart.
+        const prior = await store.betOperation(userId, idempotencyKey, betScope);
+        if (prior) return await sendDecision(prior, replayContext);
+        try {
+          const bets = await store.bets(userId);
+          const quote = await store.quote(body.quoteId);
+          if (!quote || quote.eventId !== body.eventId || quote.outcome !== body.outcome || (body.marketId && quote.marketId !== body.marketId) || (body.selectionId && quote.selectionId !== body.selectionId)) throw betRejection('Quote is missing or does not match the selection.', 400, REJECTION_CODES.quoteMismatch);
+          replayAuditContext.quoteId = quote.id;
+          replayAuditContext.odds = quote.odds;
+          if (!replay && Date.parse(quote.expiresAt) <= Date.parse(now())) throw betRejection('Quote expired. Refresh the odds and review the bet.', 409, REJECTION_CODES.quoteExpired);
+          const event = await provider.getEvent(quote.eventId);
+          const canonicalSelection = quote.selectionLabel || (quote.outcome === 'home' ? event.home : quote.outcome === 'away' ? event.away : quote.outcome === 'draw' ? 'Draw' : null);
+          replayAuditContext.canonicalSelection = canonicalSelection;
+          if (body.displayedSelection && body.displayedSelection !== canonicalSelection) throw betRejection('The displayed selection no longer matches the selected outcome. Review the slip; no bet was placed.', 409, REJECTION_CODES.selectionChanged);
+          if (body.displayedOdds != null && Number(body.displayedOdds) !== Number(quote.odds)) throw betRejection('The displayed price changed. Review the updated odds; no bet was placed.', 409, REJECTION_CODES.priceChanged);
+          // This product flow records fake-money demo bets locally. An odds feed
+          // is not an execution venue: validate its current quote read-only and
+          // never create a simulated/provider-side wager before the wallet commit.
+          if (typeof provider.validateBetQuote === 'function') {
+            try { await provider.validateBetQuote({ quoteId: quote.id, eventId: quote.eventId, outcome: quote.outcome, marketId: quote.marketId, selectionId: quote.selectionId, stake: body.stake }); }
+            catch (error) { throw tagProviderQuoteRefusal(error); }
+          }
+          const wallet = await store.wallet(userId);
+          let result;
+          try { result = placeBet({ selection: { eventId: quote.eventId, outcome: quote.outcome, odds: quote.odds, marketId: quote.marketId, selectionId: quote.selectionId, marketType: quote.marketType, period: quote.period, line: quote.line, selectionLabel: quote.selectionLabel }, stake: body.stake, availableBalance: fromMinorUnits(wallet.balanceMinor), existingBets: bets, existingLedger: await store.ledger(userId), idFactory, idempotencyKey, now: now(), quoteId: quote.id }); }
+          catch (error) { throw tagBetRefusal(error); }
+          const bet = { ...result.bet, userId, requestFingerprint };
+          const persisted = await store.acceptBetTransaction({ scope: betScope, bet, ledgerEntry: result.ledgerEntry, auditEvent: { id: idFactory('AUDIT'), action: 'bet.accepted', entityId: bet.id, runId: replay?.info().run?.id, requestId: replayAuditContext.requestId, userId, idempotencyKey, requestFingerprint, eventId: quote.eventId, marketId: quote.marketId, selectionId: quote.selectionId, outcome: quote.outcome, canonicalSelection, displayedSelection: replayAuditContext.displayedSelection, displayedOdds: replayAuditContext.displayedOdds, quoteId: quote.id, odds: quote.odds, execution: 'rovva_fake_money_demo', createdAt: now() } });
+          if (persisted.declined) return await sendDecision(persisted.declined, replayContext);
+          if (persisted.duplicate) return await sendDecision({ operationKey: idempotencyKey, state: 'accepted', bet: persisted.bet }, replayContext);
           replayAuditContext = null;
-          return json(res, 200, { duplicate: true, bet: publicBetWithAssets(duplicate), wallet: await store.serializeWallet(userId) });
+          return json(res, 201, { duplicate: false, bet: publicBetWithAssets(persisted.bet), operation: operationResponse({ operationKey: idempotencyKey, state: 'accepted', betId: persisted.bet.id, bet: persisted.bet, createdAt: persisted.bet.acceptedAt, resolvedAt: persisted.bet.acceptedAt }), wallet: await store.serializeWallet(userId), ledgerEntry: persisted.ledgerEntry });
+        } catch (error) {
+          tagBetRefusal(error);
+          if (!error?.reasonCode) throw error;
+          // Persist the refusal under the same locks acceptance uses. If another request accepted first, that ticket wins.
+          const statusCode = error.statusCode || 422;
+          const { decision, created } = await store.recordBetOperationRejection({ userId, scope: betScope, operationKey: idempotencyKey, requestFingerprint, reasonCode: error.reasonCode, message: error.message, httpStatus: statusCode, at: now() });
+          if (created && replayAuditContext) {
+            try { await store.addAuditEvent({ id: idFactory('AUDIT'), runId: replay?.info().run?.id, ...replayAuditContext, statusCode, reasonCode: error.reasonCode, reason: error.message, createdAt: now() }); } catch { /* The refusal decision is already durable. */ }
+          }
+          return await sendDecision(decision, replayContext);
         }
-        const quote = await store.quote(body.quoteId);
-        if (!quote || quote.eventId !== body.eventId || quote.outcome !== body.outcome || (body.marketId && quote.marketId !== body.marketId) || (body.selectionId && quote.selectionId !== body.selectionId)) throw Object.assign(new Error('Quote is missing or does not match the selection.'), { statusCode: 400 });
-        replayAuditContext.quoteId = quote.id;
-        replayAuditContext.odds = quote.odds;
-        if (!replay && Date.parse(quote.expiresAt) <= Date.parse(now())) throw Object.assign(new Error('Quote expired. Refresh the odds and review the bet.'), { statusCode: 409 });
-        const event = await provider.getEvent(quote.eventId);
-        const canonicalSelection = quote.selectionLabel || (quote.outcome === 'home' ? event.home : quote.outcome === 'away' ? event.away : quote.outcome === 'draw' ? 'Draw' : null);
-        replayAuditContext.canonicalSelection = canonicalSelection;
-        if (body.displayedSelection && body.displayedSelection !== canonicalSelection) throw Object.assign(new Error('The displayed selection no longer matches the selected outcome. Review the slip; no bet was placed.'), { statusCode: 409 });
-        if (body.displayedOdds != null && Number(body.displayedOdds) !== Number(quote.odds)) throw Object.assign(new Error('The displayed price changed. Review the updated odds; no bet was placed.'), { statusCode: 409 });
-        // This product flow records fake-money demo bets locally. An odds feed
-        // is not an execution venue: validate its current quote read-only and
-        // never create a simulated/provider-side wager before the wallet commit.
-        if (typeof provider.validateBetQuote === 'function') await provider.validateBetQuote({ quoteId: quote.id, eventId: quote.eventId, outcome: quote.outcome, marketId: quote.marketId, selectionId: quote.selectionId, stake: body.stake });
-        const wallet = await store.wallet(userId);
-        const result = placeBet({ selection: { eventId: quote.eventId, outcome: quote.outcome, odds: quote.odds, marketId: quote.marketId, selectionId: quote.selectionId, marketType: quote.marketType, period: quote.period, line: quote.line, selectionLabel: quote.selectionLabel }, stake: body.stake, availableBalance: fromMinorUnits(wallet.balanceMinor), existingBets: bets, existingLedger: await store.ledger(userId), idFactory, idempotencyKey, now: now(), quoteId: quote.id });
-        const bet = { ...result.bet, userId, requestFingerprint };
-        const persisted = await store.acceptBetTransaction({ bet, ledgerEntry: result.ledgerEntry, auditEvent: { id: idFactory('AUDIT'), action: 'bet.accepted', entityId: bet.id, runId: replay?.info().run?.id, requestId: replayAuditContext.requestId, userId, idempotencyKey, requestFingerprint, eventId: quote.eventId, marketId: quote.marketId, selectionId: quote.selectionId, outcome: quote.outcome, canonicalSelection, displayedSelection: replayAuditContext.displayedSelection, displayedOdds: replayAuditContext.displayedOdds, quoteId: quote.id, odds: quote.odds, execution: 'rovva_fake_money_demo', createdAt: now() } });
-        if (persisted.duplicate) {
-          try { await store.addAuditEvent({ id: idFactory('AUDIT'), action: 'bet.idempotent_replay', entityId: persisted.bet.id, userId, requestId: replayAuditContext.requestId, idempotencyKey, requestFingerprint, quoteId: persisted.bet.quoteId, createdAt: now() }); } catch { /* Preserve the confirmed bet result if diagnostic persistence fails. */ }
-          replayAuditContext = null;
-          return json(res, 200, { duplicate: true, bet: publicBetWithAssets(persisted.bet), wallet: await store.serializeWallet(userId) });
-        }
-        replayAuditContext = null;
-        return json(res, 201, { duplicate: false, bet: publicBetWithAssets(persisted.bet), wallet: await store.serializeWallet(userId), ledgerEntry: persisted.ledgerEntry });
       }
       if (req.method === 'GET' && url.pathname === '/api/bets') return json(res, 200, { bets: (await store.bets(userId)).map(publicBetWithAssets) });
       if (req.method === 'GET' && parts[0] === 'api' && parts[1] === 'bets' && parts[2] && parts.length === 3) {
@@ -600,11 +685,24 @@ export function createRovvaRequestHandler(options = {}) {
             : Boolean(authUser?.id && configuredOperators.has(authUser.id));
           if (!authorized) throw forbidden('Settlement requires an authorized operator account.');
         }
+        const delivery = normalizeSettlementDelivery(body, bet, { environment: process.env.ROVVA_ENVIRONMENT || 'local', source: replay ? 'historical_replay' : 'rovva_internal_result' });
+        const respond = async persisted => json(res, 200, { duplicate: Boolean(persisted.duplicate), delivery: persisted.delivery, bet: publicBet(persisted.bet), settlement: persisted.settlement, wallet: await store.serializeWallet(userId), ledgerEntry: persisted.ledgerEntry });
+        const previous = await store.settlementReceipt(userId, bet.id, delivery);
+        if (previous) return await respond(previous);
+        if (['won', 'lost', 'void', 'cancelled', 'cashed_out', 'corrected'].includes(bet.status)) throw settlementConflict();
         if (replay) await replay.validateSettlement(bet, body.result);
         const wallet = await store.wallet(userId);
-        const result = settleBetApplication({ bet, result: body.result, balance: fromMinorUnits(wallet.balanceMinor), existingLedger: await store.ledger(userId), idFactory, now: now(), reason: body.reason });
-        const persisted = await store.settleBetTransaction({ bet: result.bet, settlement: result.settlement, ledgerEntry: result.ledgerEntry, auditEvent: { id: idFactory('AUDIT'), action: 'bet.settled', entityId: bet.id, createdAt: now() } });
-        return json(res, 200, { bet: publicBet(persisted.bet), settlement: persisted.settlement, wallet: await store.serializeWallet(userId), ledgerEntry: persisted.ledgerEntry });
+        try {
+        const result = settleBetApplication({ bet, result: body.result, balance: fromMinorUnits(wallet.balanceMinor), existingLedger: await store.ledger(userId), idFactory, now: now(), reason: delivery.reason });
+        const persisted = await store.settleBetTransaction({ bet: result.bet, settlement: result.settlement, ledgerEntry: result.ledgerEntry, delivery, auditEvent: { id: idFactory('AUDIT'), action: 'bet.settled', entityId: bet.id, userId, sourceResultId: delivery.sourceResultId, resultVersion: delivery.version, source: delivery.source, fingerprint: delivery.fingerprint, createdAt: now() } });
+        return await respond(persisted);
+        } catch (error) {
+          // Another identical delivery can commit after the earlier lookup but
+          // before application validation reads the ledger. Recover its receipt.
+          const committed = await store.settlementReceipt(userId, bet.id, delivery);
+          if (committed) return await respond(committed);
+          throw error;
+        }
       }
       if (url.pathname === '/api/operator/reconciliation' || /^\/api\/operator\/reconciliation\/[^/]+\/resolve$/.test(url.pathname)) {
         // Operators are listed by id; a development or simulation identity can only be an operator if it is named here, and never in production.
@@ -739,7 +837,8 @@ export function createRovvaRequestHandler(options = {}) {
         } catch { /* Preserve the original API error if audit persistence fails. */ }
       }
       const message = statusCode >= 500 ? 'A backend error occurred. Check the backend log for details.' : error instanceof Error ? error.message : 'Request failed.';
-      return json(res, statusCode, { error: message });
+      const publicCode = error?.reasonCode || (['idempotency_conflict', 'invalid_operation_key', 'settlement_conflict', 'unsupported_settlement', 'settlement_version_unsupported', 'settlement_not_final', 'stake_hold_conflict'].includes(error?.code) ? error.code : undefined);
+      return json(res, statusCode, publicCode ? { error: message, code: publicCode } : { error: message });
     }
   };
   // Serialize local replay operations so a restart cannot switch wallets halfway
