@@ -74,7 +74,7 @@ test('HTTP handler quote → bet → settlement, duplicate requests and isolated
   assert.deepEqual(event.outcomeKeys, ['home', 'away']);
   const { quote } = await request('/api/quotes', { eventId: event.id, outcome: 'home' });
   assert.equal(replay.store.state.auditEvents[0].action, 'quote.issued');
-  const body = { eventId: event.id, outcome: 'home', quoteId: quote.id, stake: 10, idempotencyKey: 'one', clientAttemptId: 'attempt-one', displayedSelection: 'A', displayedOdds: 2 };
+  const body = { eventId: event.id, outcome: 'home', quoteId: quote.id, stake: 10, idempotencyKey: 'replay-key-one', clientAttemptId: 'attempt-one', displayedSelection: 'A', displayedOdds: 2 };
   const [first, duplicate] = await Promise.all([request('/api/bets', body), request('/api/bets', body)]);
   assert.equal(first.status, 201); assert.equal(duplicate.duplicate, true);
   assert.equal(first.wallet.balance, 990);
@@ -100,7 +100,7 @@ test('expired quotes, suspension, unknown outcomes and cross-origin writes fail 
   const { request } = setup(t);
   const { quote } = await request('/api/quotes', { eventId: 'test-match', outcome: 'home' });
   await request('/api/replay/control', { action: 'advance', seconds: 61 });
-  assert.equal((await request('/api/bets', { eventId: 'test-match', outcome: 'home', quoteId: quote.id, stake: 10, idempotencyKey: 'expired' })).status, 409);
+  assert.equal((await request('/api/bets', { eventId: 'test-match', outcome: 'home', quoteId: quote.id, stake: 10, idempotencyKey: 'replay-expired' })).status, 409);
   await request('/api/replay/control', { action: 'suspend' });
   assert.equal((await request('/api/quotes', { eventId: 'test-match', outcome: 'away' })).status, 409);
   assert.equal((await request('/api/replay/control', { action: 'result', result: 'draw' })).status, 409);
@@ -122,7 +122,7 @@ test('selection and displayed-price mismatches are rejected and audited before b
   const { replay, request } = setup(t);
   const event = (await request('/api/events')).events[0];
   const { quote } = await request('/api/quotes', { eventId: event.id, outcome: 'home', clientAttemptId: 'attempt-mismatch', displayedSelection: 'A', displayedOdds: 2 });
-  const mismatch = await request('/api/bets', { eventId: event.id, outcome: 'home', quoteId: quote.id, stake: 10, idempotencyKey: 'mismatch', clientAttemptId: 'attempt-mismatch', displayedSelection: 'B', displayedOdds: 2 });
+  const mismatch = await request('/api/bets', { eventId: event.id, outcome: 'home', quoteId: quote.id, stake: 10, idempotencyKey: 'replay-mismatch', clientAttemptId: 'attempt-mismatch', displayedSelection: 'B', displayedOdds: 2 });
   assert.equal(mismatch.status, 409);
   assert.match(mismatch.error, /displayed selection/i);
   assert.equal(replay.store.state.bets.length, 0);
@@ -134,7 +134,7 @@ test('a quote that becomes unavailable before placement is rejected and logged',
   const event = (await request('/api/events')).events[0];
   const { quote } = await request('/api/quotes', { eventId: event.id, outcome: 'home', clientAttemptId: 'attempt-suspend', displayedSelection: 'A', displayedOdds: 2 });
   await request('/api/replay/control', { action: 'advance', seconds: 200 });
-  const rejected = await request('/api/bets', { eventId: event.id, outcome: 'home', quoteId: quote.id, stake: 10, idempotencyKey: 'suspended', clientAttemptId: 'attempt-suspend', displayedSelection: 'A', displayedOdds: 2 });
+  const rejected = await request('/api/bets', { eventId: event.id, outcome: 'home', quoteId: quote.id, stake: 10, idempotencyKey: 'replay-suspended', clientAttemptId: 'attempt-suspend', displayedSelection: 'A', displayedOdds: 2 });
   assert.equal(rejected.status, 409);
   assert.match(rejected.error, /unavailable/i);
   assert.equal(replay.store.state.bets.length, 0);
@@ -163,7 +163,7 @@ test('loss, cancelled refund and expiring demo cash-out each reconcile without d
   for (const [outcome, action, expected] of [['away', 'finish', 990], ['home', 'cancel', 1000], ['home', 'sell', null]]) {
     await request('/api/replay/control', { action: 'restart' });
     const { quote } = await request('/api/quotes', { eventId: 'test-match', outcome });
-    const placed = await request('/api/bets', { eventId: 'test-match', outcome, quoteId: quote.id, stake: 10, idempotencyKey: action });
+    const placed = await request('/api/bets', { eventId: 'test-match', outcome, quoteId: quote.id, stake: 10, idempotencyKey: `replay-${action}` });
     let expectedBalance = expected;
     if (action === 'sell') {
       const { offer } = await request(`/api/bets/${placed.bet.id}/cashout/quote`, {});
