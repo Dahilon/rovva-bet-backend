@@ -40,6 +40,8 @@ async function chapaRequest(path, { method = 'GET', body, headers = {}, fetchImp
 function normalizeStatus(value, { payout = false } = {}) {
   const status = String(value || 'pending').trim().toLowerCase();
   if (['success', 'completed'].includes(status)) return 'success';
+  // An incomplete or reversed payout is not proof that a held amount can be spent again.
+  if (payout && ['incomplete', 'reversed'].includes(status)) return 'pending';
   if (['failed', 'cancelled', 'incomplete', 'blocked', 'reversed', 'otp_failed'].includes(status)) return 'failed';
   if (payout && ['processing', 'auth_needed', 'otp_needed'].includes(status)) return 'pending';
   return 'pending';
