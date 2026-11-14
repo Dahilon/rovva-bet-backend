@@ -118,3 +118,11 @@ test('provider network failures become retry-safe upstream errors without exposi
     return true;
   });
 });
+
+test('incomplete or reversed payout verification remains pending so funds stay held', async () => {
+  useTestConfig();
+  for (const status of ['incomplete', 'reversed']) {
+    const result = await verifyChapaTransfer('fixture', { fetchImpl: async () => jsonResponse({ status: 'success', data: { status } }) });
+    assert.equal(result.status, 'pending');
+  }
+});
