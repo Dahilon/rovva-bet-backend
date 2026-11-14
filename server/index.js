@@ -1,4 +1,6 @@
 import http from 'node:http';
+import { paymentVerificationEvidence } from './paymentVerification.js';
+import { paymentStaffRole, paymentStaffPermissions, paymentCaseAssignees } from './security/paymentStaff.js';
 import { normalizeSettlementDelivery, settlementConflict } from './settlementDelivery.js';
 import pg from 'pg';
 import { createPaymentSimulator } from './paymentSimulator.js';
@@ -42,7 +44,7 @@ function json(res, status, payload) {
   const body = Buffer.from(JSON.stringify(payload));
   const accepted = String(res.acceptEncoding || '');
   const encoding = body.length < COMPRESS_MIN_BYTES ? null : /\bbr\b/.test(accepted) ? 'br' : /\bgzip\b/.test(accepted) ? 'gzip' : null;
-  const headers = { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS, Vary: 'Accept-Encoding' };
+  const headers = { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS, Vary: 'Accept-Encoding', ...(res.privateEvidence ? { 'Cache-Control': 'no-store', Pragma: 'no-cache' } : {}) };
   // Unchanged GET data revalidates to an empty 304 instead of re-sending the whole body.
   if (status === 200 && res.cacheable) {
     const etag = `"${createHash('sha1').update(body).digest('base64url')}"`;
@@ -205,6 +207,21 @@ export function createRovvaRequestHandler(options = {}) {
     verifyTransfer: verifyChapaTransfer,
     listBanks: listChapaBanks,
   };
+  const observePayment = async (intent, channel, perform) => {
+    const evidenceFor = verified => paymentVerificationEvidence({ intent, channel, ...verified, source: options.chapa ? 'fixture' : 'chapa_test_api' });
+    const record = evidence => store.recordPaymentVerification({ txRef: intent.txRef, userId: intent.userId, evidence });
+    let verified;
+    try { verified = await perform(); }
+    catch (error) { await record(evidenceFor({ unavailable: true })); throw error; }
+    const observation = evidenceFor({ verified });
+    const evidence = await record(observation);
+    return { ...verified, evidenceDigest: evidence.digest, evidenceIssues: observation.snapshot.issues };
+  };
+  const flagVerificationMismatch = (intent, verified, source) => {
+    const issues = verified.evidenceIssues;
+    const kind = issues.some(issue => ['mode_mismatch', 'reference_mismatch'].includes(issue)) ? 'manual_review' : issues.includes('currency_mismatch') ? 'currency_mismatch' : 'amount_mismatch';
+    return store.flagPaymentForReconciliation({ txRef: intent.txRef, kind, detail: { source, verificationDigest: verified.evidenceDigest, issues } });
+  };
   if (REAL_MONEY_ENABLED !== false) throw new Error('Real-money functionality must remain disabled.');
   const idFactory = (prefix) => `${prefix}-${randomUUID()}`;
   // Chapa v2 limits merchant_reference to 20 characters.
@@ -261,10 +278,13 @@ export function createRovvaRequestHandler(options = {}) {
         if (!txRef) return json(res, 400, { error: 'Chapa transaction reference is required.' });
         const intent = await store.chapaIntentForProvider(txRef);
         if (!intent || intent.direction !== 'deposit') return json(res, 404, { error: 'Chapa test deposit not found.' });
-        const verified = await chapa.verifyDeposit(intent.providerReference || txRef);
-        if (verified.status === 'success' && ((verified.mode && verified.mode !== 'test') || verified.currency !== 'ETB' || Math.round(verified.amount * 100) !== intent.amountMinor || (verified.merchantReference && verified.merchantReference !== txRef))) return json(res, 409, { error: 'Verified provider mode, reference, amount, or currency did not match the Rovva test intent.' });
-        const result = await store.completeChapaIntent({ txRef, userId: intent.userId, status: ['success', 'failed'].includes(verified.status) ? verified.status : 'pending', providerReference: verified.providerReference, ledgerId: idFactory('TX'), description: 'Chapa test-mode deposit', createdAt: now() });
-        return json(res, 200, { received: true, status: result.status, realMoneyEnabled: false });
+        const verified = await observePayment(intent, 'deposit_callback', () => chapa.verifyDeposit(intent.providerReference || txRef));
+        if (verified.status === 'success' && verified.evidenceIssues.length) {
+          await flagVerificationMismatch(intent, verified, 'callback_status_check');
+          return json(res, 409, { error: 'Verified provider mode, reference, amount, or currency did not match the Rovva test intent.', reconciliationRequired: true, realMoneyEnabled: false });
+        }
+        const result = await store.completeChapaIntent({ txRef, userId: intent.userId, status: ['success', 'failed'].includes(verified.status) ? verified.status : 'pending', providerReference: verified.providerReference, verificationDigest: verified.evidenceDigest, ledgerId: idFactory('TX'), description: 'Chapa test-mode deposit', createdAt: now() });
+        return json(res, 200, { received: true, status: result.status, reconciliationRequired: Boolean(result.reconciliationRequired), realMoneyEnabled: false });
       }
       if (req.method === 'POST' && url.pathname === '/api/payments/chapa/webhook') {
         if (!chapa.isConfigured()) return json(res, 503, { error: 'Chapa test mode is not configured.' });
@@ -275,13 +295,14 @@ export function createRovvaRequestHandler(options = {}) {
         const eventHash = createHash('sha256').update(rawBody).digest('hex');
         const inbox = await store.recordWebhookEvent({ provider: 'chapa', eventHash, signatureValid: true });
         if (!inbox.first && inbox.processed) return json(res, 200, { received: true, duplicate: true, realMoneyEnabled: false });
-        const finish = (result) => store.finishWebhookEvent(inbox.id, { result });
+        const finish = (result, transactionId = null) => store.finishWebhookEvent(inbox.id, { result, transactionId });
         if (String(event.webhook_type || '').toLowerCase() === 'refund' || ['payment.partially_refunded', 'payment.fully_refunded', 'payout.reversed', 'charge.refunded', 'charge.reversed'].includes(String(event.event || '').toLowerCase())) {
           // A reversal never moves balances by itself: park the payment for a human and keep a durable record.
           const reversedRef = String(event.merchant_reference || event.tx_ref || event.reference || '');
           const kind = String(event.event || event.webhook_type || '').toLowerCase().includes('refund') ? 'refund' : 'reversal';
+          const reversedIntent = reversedRef ? await store.chapaIntentForProvider(reversedRef) : null;
           if (reversedRef) await store.flagPaymentForReconciliation({ txRef: reversedRef, kind, detail: { event: String(event.event || event.webhook_type || '').slice(0, 60) }, eventHash });
-          await finish('reconciliation_required');
+          await finish('reconciliation_required', reversedIntent?.transactionId || reversedIntent?.id || null);
           return json(res, 200, { received: true, reconciliationRequired: true, realMoneyEnabled: false });
         }
         const isPayout = String(event.webhook_type || '').toLowerCase() === 'payout';
@@ -290,21 +311,23 @@ export function createRovvaRequestHandler(options = {}) {
         const intent = await store.chapaIntentForProvider(txRef);
         const expectedDirection = isPayout ? 'withdrawal' : 'deposit';
         if (!intent || intent.direction !== expectedDirection) { await finish('ignored_unknown_reference'); return json(res, 200, { received: true, ignored: true, reason: 'unknown_reference' }); }
-        const mismatch = async (kind, error) => { await store.flagPaymentForReconciliation({ txRef, kind, detail: { providerStatus: 'success' }, eventHash }); await finish(`rejected_${kind}`); return json(res, 409, { error }); };
+        const mismatch = async (kind, error, detail = {}) => { await store.flagPaymentForReconciliation({ txRef, kind, detail: { providerStatus: 'success', verificationDigest: verified.evidenceDigest, ...detail }, eventHash }); await finish(`rejected_${kind}`, intent.transactionId || intent.id); return json(res, 409, { error, reconciliationRequired: true, realMoneyEnabled: false }); };
         const providerReference = event.chapa_reference || intent.providerReference || txRef;
-        const verified = isPayout ? await chapa.verifyTransfer(providerReference) : await chapa.verifyDeposit(providerReference);
+        const verified = await observePayment(intent, isPayout ? 'payout_webhook' : 'payment_webhook', () => isPayout ? chapa.verifyTransfer(providerReference) : chapa.verifyDeposit(providerReference));
         if (verified.status === 'success') {
+          if (verified.evidenceIssues.includes('amount_missing_or_invalid')) return mismatch('amount_mismatch', 'Provider verification did not supply a valid payment amount.');
+          if (verified.evidenceIssues.includes('mode_mismatch')) return mismatch('manual_review', 'Provider verification did not confirm a test-mode payment.');
           if (!isPayout && ((verified.mode && verified.mode !== 'test') || (event.mode && event.mode !== 'test'))) return mismatch('manual_review', 'Provider verification did not confirm a test-mode payment.');
           if (verified.merchantReference && verified.merchantReference !== txRef) return mismatch('manual_review', 'Provider reference did not match the Rovva intent.');
-          const amount = verified.amount ?? Number(event.amount);
-          const currency = verified.currency || String(event.currency || '');
+          const amount = verified.amount;
+          const currency = verified.currency;
           if (currency !== 'ETB') return mismatch('currency_mismatch', 'Verified provider amount or currency did not match the Rovva test intent.');
           if (!Number.isFinite(amount) || Math.round(amount * 100) !== intent.amountMinor) return mismatch('amount_mismatch', 'Verified provider amount or currency did not match the Rovva test intent.');
         }
         const status = ['success', 'failed'].includes(verified.status) ? verified.status : 'pending';
-        const result = await store.completeChapaIntent({ txRef, userId: intent.userId, status, providerReference: verified.providerReference || providerReference, ledgerId: idFactory('TX'), description: `Chapa test-mode ${expectedDirection}`, createdAt: now() });
-        await finish(`processed_${result.status}`);
-        return json(res, 200, { received: true, status: result.status, duplicate: result.duplicate, realMoneyEnabled: false });
+        const result = await store.completeChapaIntent({ txRef, userId: intent.userId, status, providerReference: verified.providerReference || providerReference, verificationDigest: verified.evidenceDigest, ledgerId: idFactory('TX'), description: `Chapa test-mode ${expectedDirection}`, createdAt: now() });
+        await finish(`processed_${result.status}`, intent.transactionId || intent.id);
+        return json(res, 200, { received: true, status: result.status, reconciliationRequired: Boolean(result.reconciliationRequired), duplicate: result.duplicate, realMoneyEnabled: false });
       }
       const authUser = await authenticate(req);
       if (authUser) await store.upsertUser({ id: authUser.id, name: authUser.user_metadata?.full_name || authUser.user_metadata?.name || authUser.email || 'Rovva player', email: authUser.email, phone: authUser.phone, authProvider: authUser.app_metadata?.provider || 'oauth', authSubject: authUser.id });
@@ -314,10 +337,80 @@ export function createRovvaRequestHandler(options = {}) {
       else if (routeClass === 'public') principal = optionalRequestPrincipal(req);
       if (principal?.kind === 'development') await store.upsertUser({ id: principal.userId, name: 'Development account', authProvider: 'development', isSynthetic: true });
       req.principal = principal;
+      if (req.method === 'GET' && url.pathname === '/api/operator/reconciliation/queue') {
+        res.privateEvidence = true;
+        const role = paymentStaffRole(principal);
+        if (!role) throw forbidden('Reconciliation queue requires staff access.');
+        return json(res, 200, await store.reconciliationQueue(url.searchParams, { actorId: principal.userId, role }));
+      }
+      if (url.pathname === '/api/operator/payments/investigation') {
+        res.privateEvidence = true;
+        const role = paymentStaffRole(principal);
+        if (!role) throw forbidden('Payment investigation requires an authorized staff account.');
+        if (url.searchParams.getAll('reference').length !== 1) return json(res, 400, { error: 'Provide one exact payment reference.' });
+        return json(res, 200, { ...await store.paymentInvestigation(url.searchParams.get('reference'), { actorId: principal.userId, role }), permissions: paymentStaffPermissions(role, principal.userId), assignees: role === 'finance' ? paymentCaseAssignees() : [] });
+      }
+      if (req.method === 'GET' && url.pathname === '/api/operator/support/queue') {
+        res.privateEvidence = true;
+        const role = paymentStaffRole(principal);
+        if (!role) throw forbidden('Support queue requires staff access.');
+        return json(res, 200, await store.supportQueue(url.searchParams, { actorId: principal.userId, role }));
+      }
+      const supportCaseMatch = url.pathname.match(/^\/api\/operator\/support\/requests\/([^/]+)$/);
+      if (supportCaseMatch && req.method === 'GET') {
+        res.privateEvidence = true;
+        const role = paymentStaffRole(principal);
+        if (!role) throw forbidden('Support case access requires staff access.');
+        const supportCase = await store.supportCase(decodeURIComponent(supportCaseMatch[1]), { actorId: principal.userId, role });
+        if (!supportCase) return json(res, 404, { error: 'Support request not found.', code: 'support_request_not_found' });
+        return json(res, 200, supportCase);
+      }
+      const supportActionMatch = url.pathname.match(/^\/api\/operator\/support\/requests\/([^/]+)\/(notes|assignment|status)$/);
+      if (supportActionMatch && req.method === 'POST') {
+        res.privateEvidence = true;
+        const role = paymentStaffRole(principal);
+        if (!role) throw forbidden('Support case actions require staff access.');
+        const body = await readBody(req);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) return json(res, 400, { error: 'Support action must be a JSON object.', code: 'invalid_support_action' });
+        const kind = supportActionMatch[2] === 'notes' ? 'note' : supportActionMatch[2] === 'assignment' ? 'assignment' : 'status';
+        const result = await store.applySupportCaseAction({ ...body, id: idFactory('SUP-ACT'), requestId: decodeURIComponent(supportActionMatch[1]), actorId: principal.userId, kind, idempotencyKey: req.headers['idempotency-key'] }, role);
+        return json(res, result.duplicate ? 200 : 201, result);
+      }
+      const caseAction = url.pathname.match(/^\/api\/operator\/reconciliation\/([^/]+)\/(notes|assignment|resolve)$/);
+      if (req.method === 'POST' && caseAction) {
+        res.privateEvidence = true;
+        const role = paymentStaffRole(principal);
+        const permission = caseAction[2] === 'notes' ? 'comment' : caseAction[2] === 'resolve' ? 'resolve' : 'assign';
+        if (!paymentStaffPermissions(role, principal.userId)[permission]) throw forbidden('Your staff role cannot perform this case action.');
+        const body = await readBody(req);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) return json(res, 400, { error: 'Case action must be a JSON object.' });
+        const result = await store.applyReconciliationCaseAction({ caseId: decodeURIComponent(caseAction[1]), actorId: principal.userId, kind: caseAction[2] === 'notes' ? 'note' : caseAction[2] === 'resolve' ? 'resolution' : 'assignment', body: caseAction[2] === 'resolve' ? body.note : body.body, resolution: body.resolution, evidenceReferences: body.evidenceReferences, correctsActionId: body.correctsActionId, assigneeId: body.assigneeId, expectedVersion: body.expectedVersion, idempotencyKey: req.headers['idempotency-key'] }, role);
+        return json(res, result.duplicate ? 200 : 201, result);
+      }
       req.user = authUser || null;
       req.userId = principal?.userId;
       req.isAuthenticated = Boolean(principal);
       const userId = principal?.userId;
+      const publicSupportRequest = (request) => {
+        if (!request) return request;
+        const { userId: _userId, ...safeRequest } = request;
+        return safeRequest;
+      };
+      if (url.pathname === '/api/support/requests') {
+        if (req.method === 'GET') return json(res, 200, { requests: (await store.supportRequests(userId)).map(publicSupportRequest) });
+        if (req.method === 'POST') {
+          const body = await readBody(req);
+          if (!body || typeof body !== 'object' || Array.isArray(body)) return json(res, 400, { error: 'Support request must be a JSON object.', code: 'invalid_support_request' });
+          const request = await store.createSupportRequest({ ...body, id: idFactory('SUP'), userId, createdAt: now() });
+          return json(res, 201, { request: publicSupportRequest(request) });
+        }
+      }
+      const supportRequestMatch = url.pathname.match(/^\/api\/support\/requests\/([^/]+)$/);
+      if (req.method === 'GET' && supportRequestMatch) {
+        const request = await store.supportRequest(decodeURIComponent(supportRequestMatch[1]), userId);
+        if (!request) return json(res, 404, { error: 'Support request not found.', code: 'support_request_not_found' });
+        return json(res, 200, { request: publicSupportRequest(request) });
+      }
       if (url.pathname.startsWith('/api/wallet/simulation/payments')) {
         if (!paymentSimulator || principal?.kind !== 'development') return json(res, 403, { error: 'Internal payment simulation requires a development account and an enabled test backend.' });
         const route = url.pathname.match(/^\/api\/wallet\/simulation\/payments(?:\/([^/]+)(\/resolve)?)?$/);
@@ -374,10 +467,14 @@ export function createRovvaRequestHandler(options = {}) {
         const txRef = decodeURIComponent(chapaDepositStatus[1]);
         const intent = await store.chapaIntentByRef(txRef, userId);
         if (!intent || intent.direction !== 'deposit') return json(res, 404, { error: 'Test deposit not found.' });
+        if (intent.reconciliationRequired) return json(res, 200, { intent, wallet: await store.serializeWallet(userId), reconciliationRequired: true, mode: 'test' });
         if (intent.status === 'success' || intent.status === 'failed') return json(res, 200, { intent, wallet: await store.serializeWallet(userId), mode: 'test' });
-        const verified = await chapa.verifyDeposit(intent.providerReference || txRef);
-        if (verified.status === 'success' && ((verified.mode && verified.mode !== 'test') || verified.currency !== 'ETB' || Math.round(verified.amount * 100) !== intent.amountMinor || (verified.merchantReference && verified.merchantReference !== txRef))) return json(res, 409, { error: 'Verified provider mode, reference, amount, or currency did not match the Rovva test intent.' });
-        const result = await store.completeChapaIntent({ txRef, userId: intent.userId, status: ['success', 'failed'].includes(verified.status) ? verified.status : 'pending', providerReference: verified.providerReference, ledgerId: idFactory('TX'), description: 'Chapa test-mode deposit', createdAt: now() });
+        const verified = await observePayment(intent, 'deposit_status', () => chapa.verifyDeposit(intent.providerReference || txRef));
+        if (verified.status === 'success' && verified.evidenceIssues.length) {
+          await flagVerificationMismatch(intent, verified, 'deposit_status_check');
+          return json(res, 409, { error: 'Verified provider mode, reference, amount, or currency did not match the Rovva test intent.', reconciliationRequired: true, realMoneyEnabled: false });
+        }
+        const result = await store.completeChapaIntent({ txRef, userId: intent.userId, status: ['success', 'failed'].includes(verified.status) ? verified.status : 'pending', providerReference: verified.providerReference, verificationDigest: verified.evidenceDigest, ledgerId: idFactory('TX'), description: 'Chapa test-mode deposit', createdAt: now() });
         return json(res, 200, { intent: { ...intent, status: result.status }, wallet: result.status === 'success' ? await store.serializeWallet(userId) : undefined, mode: 'test', duplicate: result.duplicate });
       }
       if (req.method === 'POST' && url.pathname === '/api/wallet/chapa/withdrawals') {
@@ -401,20 +498,23 @@ export function createRovvaRequestHandler(options = {}) {
         if (!created.created) return json(res, 200, { intent: created.intent, mode: 'test', duplicate: true });
         try {
           await store.reserveChapaWithdrawal({ txRef, userId, ledgerId: idFactory('TX'), description: 'Chapa test-mode withdrawal hold', createdAt: now() });
-          const transfer = await chapa.initiateTransfer({ amount: amountMinor / 100, bankSlug, bankName: selectedBank.name, accountName, accountNumber, reference: txRef, idempotencyKey });
+          const transfer = await observePayment(created.intent, 'payout_creation', () => chapa.initiateTransfer({ amount: amountMinor / 100, bankSlug, bankName: selectedBank.name, accountName, accountNumber, reference: txRef, idempotencyKey }));
           let status = transfer.status;
           let providerReference = transfer.providerReference;
+          let verificationDigest = transfer.evidenceDigest;
           if (status === 'success') {
-            const verified = await chapa.verifyTransfer(providerReference || txRef);
-            if (verified.status === 'success' && (verified.currency !== 'ETB' || verified.amount == null || Math.round(verified.amount * 100) !== amountMinor || (verified.merchantReference && verified.merchantReference !== txRef))) {
+            const verified = await observePayment(created.intent, 'withdrawal_submission', () => chapa.verifyTransfer(providerReference || txRef));
+            verificationDigest = verified.evidenceDigest;
+            if (verified.status === 'success' && verified.evidenceIssues.length) {
+              await flagVerificationMismatch(created.intent, verified, 'withdrawal_submission_verification');
               return json(res, 409, { error: 'Verified payout reference, amount, or currency did not match the Rovva test request.', reconciliationRequired: true, realMoneyEnabled: false });
             }
             status = verified.status;
             providerReference = verified.providerReference || providerReference;
           }
-          const result = await store.completeChapaIntent({ txRef, userId, status: ['success', 'failed'].includes(status) ? status : 'pending', providerReference, ledgerId: idFactory('TX'), description: 'Chapa test-mode withdrawal', createdAt: now() });
+          const result = await store.completeChapaIntent({ txRef, userId, status: ['success', 'failed'].includes(status) ? status : 'pending', providerReference, verificationDigest, ledgerId: idFactory('TX'), description: 'Chapa test-mode withdrawal', createdAt: now() });
           const intent = await store.chapaIntentByRef(txRef, userId);
-          return json(res, 201, { intent: { ...intent, status: result.status }, wallet: result.status === 'success' ? await store.serializeWallet(userId) : undefined, mode: 'test', realMoneyEnabled: false });
+          return json(res, 201, { intent: { ...intent, status: result.status }, reconciliationRequired: Boolean(result.reconciliationRequired), wallet: result.status === 'success' ? await store.serializeWallet(userId) : undefined, mode: 'test', realMoneyEnabled: false });
         } catch (error) {
           const latest = await store.chapaIntentByRef(txRef, userId);
           if (!latest?.fundsReserved) {
@@ -430,10 +530,14 @@ export function createRovvaRequestHandler(options = {}) {
         const txRef = decodeURIComponent(chapaWithdrawalStatus[1]);
         const intent = await store.chapaIntentByRef(txRef, userId);
         if (!intent || intent.direction !== 'withdrawal') return json(res, 404, { error: 'Test withdrawal not found.' });
+        if (intent.reconciliationRequired) return json(res, 200, { intent, wallet: await store.serializeWallet(userId), reconciliationRequired: true, mode: 'test' });
         if (intent.status === 'success' || intent.status === 'failed') return json(res, 200, { intent, wallet: await store.serializeWallet(userId), mode: 'test' });
-        const verified = await chapa.verifyTransfer(intent.providerReference || txRef);
-        if (verified.status === 'success' && (verified.currency !== 'ETB' || verified.amount == null || Math.round(verified.amount * 100) !== intent.amountMinor || (verified.merchantReference && verified.merchantReference !== txRef))) return json(res, 409, { error: 'Verified payout reference, amount, or currency did not match the Rovva test request.' });
-        const result = await store.completeChapaIntent({ txRef, userId: intent.userId, status: ['success', 'failed'].includes(verified.status) ? verified.status : 'pending', providerReference: verified.providerReference, ledgerId: idFactory('TX'), description: 'Chapa test-mode withdrawal', createdAt: now() });
+        const verified = await observePayment(intent, 'withdrawal_status', () => chapa.verifyTransfer(intent.providerReference || txRef));
+        if (verified.status === 'success' && verified.evidenceIssues.length) {
+          await flagVerificationMismatch(intent, verified, 'withdrawal_status_check');
+          return json(res, 409, { error: 'Verified payout reference, amount, or currency did not match the Rovva test request.', reconciliationRequired: true, realMoneyEnabled: false });
+        }
+        const result = await store.completeChapaIntent({ txRef, userId: intent.userId, status: ['success', 'failed'].includes(verified.status) ? verified.status : 'pending', providerReference: verified.providerReference, verificationDigest: verified.evidenceDigest, ledgerId: idFactory('TX'), description: 'Chapa test-mode withdrawal', createdAt: now() });
         return json(res, 200, { intent: { ...intent, status: result.status }, wallet: result.status === 'success' ? await store.serializeWallet(userId) : undefined, mode: 'test', duplicate: result.duplicate });
       }
       if (req.method === 'GET' && url.pathname === '/api/auth/me') {
@@ -713,12 +817,6 @@ export function createRovvaRequestHandler(options = {}) {
           const status = url.searchParams.get('status') === 'resolved' ? 'resolved' : url.searchParams.get('status') === 'dismissed' ? 'dismissed' : 'open';
           return json(res, 200, { items: await store.reconciliationItems({ status }), status });
         }
-        if (req.method === 'POST' && parts.length === 5 && parts[4] === 'resolve') {
-          const body = await readBody(req);
-          const result = await store.resolveReconciliationItem({ id: decodeURIComponent(parts[3]), resolution: body.resolution, resolvedBy: userId, note: body.note });
-          if (!result.alreadyClosed) await store.addAuditEvent({ id: idFactory('AUDIT'), action: 'reconciliation.resolved', entityId: result.id, userId, createdAt: now(), metadata: { resolution: result.status } });
-          return json(res, 200, result);
-        }
       }
       if (req.method === 'GET' && url.pathname === '/api/wallet') return json(res, 200, { wallet: await store.serializeWallet(userId) });
       if (req.method === 'GET' && url.pathname === '/api/wallet/ledger') return json(res, 200, { ledger: await store.ledger(userId) });
@@ -845,7 +943,7 @@ export function createRovvaRequestHandler(options = {}) {
   // through an in-flight bet and simultaneous settlement reads cannot double pay.
   let pending = Promise.resolve();
   // Only public market data is revalidated via ETag; account data is never marked cacheable.
-  const withEncoding = (handle) => (req, res) => { res.acceptEncoding = req.headers?.['accept-encoding']; res.cacheable = req.method === 'GET' && /^\/api\/(events|chat\/previews)/.test(String(req.url || '')); res.ifNoneMatch = req.headers?.['if-none-match']; return handle(req, res); };
+  const withEncoding = (handle) => (req, res) => { res.privateEvidence = ['/api/operator/payments/investigation', '/api/operator/reconciliation/queue'].includes(String(req.url || '').split('?')[0]); res.acceptEncoding = req.headers?.['accept-encoding']; res.cacheable = req.method === 'GET' && /^\/api\/(events|chat\/previews)/.test(String(req.url || '')); res.ifNoneMatch = req.headers?.['if-none-match']; return handle(req, res); };
   const handler = withEncoding(replay ? (req, res) => { const work = pending.then(() => route(req, res)); pending = work.catch(() => {}); return work; } : route);
   handler.context = { store, provider, handleMatchChat, now, idFactory, handler, presence, typing }; // used by the optional chat simulation
   return handler;
