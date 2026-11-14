@@ -74,9 +74,15 @@ test('deposit pending, failure, amount/currency mismatch, and forged callback ne
   assert.equal((await request(handler, 'GET', `/api/wallet/chapa/deposits/${txRef}`)).body.intent.status, 'pending');
   assert.equal(store.wallet('demo-user').balanceMinor, 100000);
   verification = { status: 'success', amount: 11, currency: 'ETB', mode: 'test' };
-  assert.equal((await request(handler, 'GET', `/api/wallet/chapa/deposits/${txRef}`)).statusCode, 409);
+  const amountMismatch = await request(handler, 'GET', `/api/wallet/chapa/deposits/${txRef}`);
+  assert.equal(amountMismatch.statusCode, 409);
+  assert.equal(amountMismatch.body.reconciliationRequired, true);
+  assert.equal(store.reconciliationItems().some((item) => item.kind === 'amount_mismatch'), true);
   verification = { status: 'success', amount: 10, currency: 'USD', mode: 'test' };
-  assert.equal((await request(handler, 'GET', `/api/payments/chapa/callback?trx_ref=${txRef}&status=success`)).statusCode, 409);
+  const currencyMismatch = await request(handler, 'GET', `/api/payments/chapa/callback?trx_ref=${txRef}&status=success`);
+  assert.equal(currencyMismatch.statusCode, 409);
+  assert.equal(currencyMismatch.body.reconciliationRequired, true);
+  assert.equal(store.reconciliationItems().some((item) => item.kind === 'currency_mismatch'), true);
   assert.equal(store.wallet('demo-user').balanceMinor, 100000);
   verification = { status: 'failed', amount: 10, currency: 'ETB', mode: 'test' };
   assert.equal((await request(handler, 'GET', `/api/payments/chapa/callback?trx_ref=${txRef}&status=success`)).body.status, 'failed');
@@ -105,8 +111,13 @@ test('signed payment webhooks re-verify test mode and amount, and duplicate deli
     assert.equal((await webhook()).body.status, 'success');
     assert.equal((await webhook()).body.duplicate, true);
     assert.equal(calls.verifyDeposit, 1, 'an identical redelivery is recognised by the webhook inbox and does not call the provider again');
+    assert.equal(store.state.paymentVerifications.length, 1);
+    assert.equal(store.state.paymentVerifications[0].snapshot.source, 'fixture');
     assert.equal(store.wallet('demo-user').balanceMinor, 101200);
     assert.equal(store.ledger('demo-user').filter((entry) => entry.type === 'deposit').length, 1);
+    assert.equal(store.state.webhookEvents.length, 1);
+    assert.equal(store.state.webhookEvents[0].transactionId, store.state.chapaPaymentIntents[0].transactionId || store.state.chapaPaymentIntents[0].id);
+    assert.equal(store.state.webhookEvents[0].result, 'processed_success');
     assert.equal((await request(handler, 'POST', '/api/payments/chapa/webhook', event, { 'content-type': 'application/json', 'x-chapa-signature': 'bad' })).statusCode, 401);
   } finally {
     if (previousSecret === undefined) delete process.env.CHAPA_WEBHOOK_SECRET;
@@ -197,6 +208,7 @@ test('payout success with a mismatched verified amount stays reserved and is not
   assert.equal(result.body.reconciliationRequired, true);
   assert.equal(store.wallet('demo-user').balanceMinor, 96000);
   assert.equal(store.state.chapaPaymentIntents[0].fundsReserved, true);
+  assert.equal(store.reconciliationItems().some((item) => item.kind === 'amount_mismatch'), true);
 });
 
 test('ambiguous payout transport failure keeps funds reserved for status reconciliation', async () => {
@@ -254,4 +266,34 @@ test('account ownership and backend mode guard are enforced', async () => {
   assert.equal((await request(handler, 'GET', '/api/wallet/chapa/deposits/not-owned')).statusCode, 404);
   const disabled = createRovvaRequestHandler({ store: createDevelopmentStore({ persist: false }), authenticate: async () => ({ id: 'demo-user' }), chapa: { isConfigured: () => false } });
   assert.equal((await request(disabled, 'GET', '/api/wallet/chapa/banks')).statusCode, 503);
+});
+
+test('missing verified amount cannot be replaced by a signed webhook amount', async () => {
+  const previous = process.env.CHAPA_WEBHOOK_SECRET;
+  process.env.CHAPA_WEBHOOK_SECRET = 'fixture-secret';
+  try {
+    const { handler, store } = setup({ deposit: () => ({ status: 'success', currency: 'ETB', mode: 'test' }) });
+    const created = await createDeposit(handler, 10, 'missing-amount-hook');
+    const event = { webhook_type: 'payment', merchant_reference: created.body.intent.txRef, amount: '10.00', currency: 'ETB', mode: 'test' };
+    const signature = createHmac('sha256', process.env.CHAPA_WEBHOOK_SECRET).update(JSON.stringify(event)).digest('hex');
+    assert.equal((await request(handler, 'POST', '/api/payments/chapa/webhook', event, { 'x-chapa-signature': signature })).statusCode, 409);
+    assert.equal(store.wallet('demo-user').balanceMinor, 100000);
+    assert.equal(store.state.paymentVerifications[0].snapshot.amountMinor, null);
+    assert.equal(store.reconciliationItems()[0].kind, 'amount_mismatch');
+  } finally { if (previous === undefined) delete process.env.CHAPA_WEBHOOK_SECRET; else process.env.CHAPA_WEBHOOK_SECRET = previous; }
+});
+
+test('evidence persistence failure prevents deposit credit and preserves a withdrawal hold', async () => {
+  const deposit = setup({ deposit: () => ({ status: 'success', amount: 10, currency: 'ETB', mode: 'test' }) });
+  const created = await createDeposit(deposit.handler, 10, 'evidence-failure-deposit');
+  deposit.store.recordPaymentVerification = () => { throw Object.assign(new Error('evidence unavailable'), { statusCode: 503 }); };
+  assert.equal((await request(deposit.handler, 'GET', `/api/wallet/chapa/deposits/${created.body.intent.txRef}`)).statusCode, 503);
+  assert.equal(deposit.store.wallet('demo-user').balanceMinor, 100000);
+  const payout = setup({ transfer: () => ({ status: 'success' }), verifyTransfer: () => ({ status: 'success', amount: 5, currency: 'ETB' }) });
+  payout.store.recordPaymentVerification = deposit.store.recordPaymentVerification;
+  const result = await request(payout.handler, 'POST', '/api/wallet/chapa/withdrawals', { amount: 5, bankSlug: 'cbe', accountName: 'Fixture User', accountNumber: '12345678' }, key('evidence-failure-payout'));
+  assert.equal(result.statusCode, 202);
+  assert.equal(payout.store.wallet('demo-user').heldMinor, 500);
+  assert.equal(payout.calls.initiateTransfer, 1);
+  assert.equal(payout.calls.verifyTransfer, 0);
 });
