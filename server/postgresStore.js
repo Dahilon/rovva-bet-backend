@@ -1,4 +1,9 @@
 import { Pool } from 'pg';
+import { readPaymentInvestigation } from './paymentInvestigation.js';
+import { readReconciliationQueue } from './reconciliationQueue.js';
+import { applyReconciliationCaseAction } from './reconciliationCaseActions.js';
+import { readSupportQueue, readSupportCase, applySupportCaseAction } from './supportCaseActions.js';
+import { recordPaymentVerification } from './paymentVerification.js';
 import { matchSettlementReceipt, settlementConflict } from './settlementDelivery.js';
 import { fromMinorUnits } from '../src/domain/money.js';
 import { FINGERPRINT_VERSION, OPERATION_KEY_PATTERN, normalizeBetScope } from './betOperations.js';
@@ -13,7 +18,7 @@ function requireUserId(userId) {
 }
 
 const INTENT_COLUMNS = `id,user_id AS "userId",tx_ref AS "txRef",idempotency_key AS "idempotencyKey",direction,amount_minor AS "amountMinor",status,checkout_url AS "checkoutUrl",provider_reference AS "providerReference",funds_reserved AS "fundsReserved",transaction_id AS "transactionId",created_at AS "createdAt"`;
-const mapIntent = (row) => (row ? { ...row, amountMinor: Number(row.amountMinor) } : null);
+const mapIntent = (row) => (row ? { ...row, amountMinor: Number(row.amountMinor), ...(row.financialState === 'reconciliation_required' ? { intentStatus: row.status, status: 'pending', reconciliationRequired: true } : {}) } : null);
 
 function mapBet(row) {
   if (!row) return null;
@@ -67,6 +72,17 @@ function mapLedger(row) {
 }
 
 const SQUAD_COLUMNS = `s.id, s.owner_id AS "ownerId", s.name, s.description, s.visibility, s.avatar_url AS "avatarUrl", s.position_sharing_mode AS "positionSharingMode", s.created_at AS "createdAt", s.updated_at AS "updatedAt"`;
+
+const SUPPORT_TOPICS = new Set(['bet', 'wallet', 'account', 'technical', 'responsible_play', 'casino', 'other']);
+function validateSupportRequest(input) {
+  const topic = String(input.topic || 'other');
+  const reason = String(input.reason || '').trim();
+  const message = String(input.message || '').trim();
+  if (!SUPPORT_TOPICS.has(topic)) throw Object.assign(new Error('Choose a valid support topic.'), { statusCode: 400, code: 'invalid_support_topic' });
+  if (reason.length < 1 || reason.length > 80) throw Object.assign(new Error('A support reason is required.'), { statusCode: 400, code: 'invalid_support_reason' });
+  if (message.length < 1 || message.length > 4000) throw Object.assign(new Error('Your support message must be between 1 and 4000 characters.'), { statusCode: 400, code: 'invalid_support_message' });
+  return { topic, reason, message, betId: input.betId ? String(input.betId) : null, transactionId: input.transactionId ? String(input.transactionId) : null, sourcePage: input.sourcePage ? String(input.sourcePage).slice(0, 120) : null, locale: input.locale === 'am' ? 'am' : 'en' };
+}
 
 function mapSquad(row) {
   if (!row) return null;
@@ -173,6 +189,28 @@ export function createPostgresStore({ connectionString = process.env.DATABASE_UR
       return result.rows.map((row) => ({ ...row, observedAt: Number(row.observedAt), fetchedAt: Number(row.fetchedAt) }));
     },
     async user(userId) { userId = requireUserId(userId); const result = await query('SELECT id, name, email, phone, auth_provider AS "authProvider", auth_subject AS "authSubject", created_at AS "createdAt" FROM users WHERE id = $1', [userId]); return result.rows[0] || null; },
+    async createSupportRequest(input) {
+      const userId = requireUserId(input.userId);
+      const data = validateSupportRequest(input);
+      if (data.betId) {
+        const found = await query('SELECT 1 FROM bets WHERE id = $1 AND user_id = $2', [data.betId, userId]);
+        if (!found.rows[0]) throw Object.assign(new Error('The selected bet was not found for this account.'), { statusCode: 404, code: 'support_bet_not_found' });
+      }
+      if (data.transactionId) {
+        const found = await query('SELECT 1 FROM financial_transactions WHERE id = $1 AND user_id = $2', [data.transactionId, userId]);
+        if (!found.rows[0]) throw Object.assign(new Error('The selected transaction was not found for this account.'), { statusCode: 404, code: 'support_transaction_not_found' });
+      }
+      if (data.topic === 'bet' && !data.betId) throw Object.assign(new Error('Select the bet this request concerns.'), { statusCode: 400, code: 'support_bet_required' });
+      if (data.topic === 'wallet' && !data.transactionId) throw Object.assign(new Error('Select the transaction this request concerns.'), { statusCode: 400, code: 'support_transaction_required' });
+      const id = input.id;
+      const result = await query(`INSERT INTO support_requests (id,user_id,topic,reason,message,bet_id,transaction_id,source_page,locale,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$10) RETURNING id, user_id AS "userId", topic, reason, message, status, bet_id AS "betId", transaction_id AS "transactionId", source_page AS "sourcePage", locale, created_at AS "createdAt", updated_at AS "updatedAt"`, [id, userId, data.topic, data.reason, data.message, data.betId, data.transactionId, data.sourcePage, data.locale, input.createdAt || new Date().toISOString()]);
+      return result.rows[0];
+    },
+    async supportRequests(userId) { userId = requireUserId(userId); const result = await query(`SELECT id, user_id AS "userId", topic, reason, message, status, bet_id AS "betId", transaction_id AS "transactionId", source_page AS "sourcePage", locale, created_at AS "createdAt", updated_at AS "updatedAt" FROM support_requests WHERE user_id = $1 ORDER BY created_at DESC, id DESC`, [userId]); return result.rows; },
+    async supportRequest(id, userId) { userId = requireUserId(userId); const result = await query(`SELECT id, user_id AS "userId", topic, reason, message, status, bet_id AS "betId", transaction_id AS "transactionId", source_page AS "sourcePage", locale, created_at AS "createdAt", updated_at AS "updatedAt" FROM support_requests WHERE id = $1 AND user_id = $2`, [id, userId]); return result.rows[0] || null; },
+    supportQueue(params, access) { return readSupportQueue(db, params, access); },
+    supportCase(id, access) { return readSupportCase(db, id, access); },
+    applySupportCaseAction(input, role) { return applySupportCaseAction(db, input, role); },
     async upsertUser(user) {
       const result = await query(`INSERT INTO users (id, name, email, phone, auth_provider, auth_subject, is_synthetic, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,now()) ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, email = EXCLUDED.email, phone = EXCLUDED.phone, auth_provider = EXCLUDED.auth_provider, auth_subject = EXCLUDED.auth_subject, is_synthetic = users.is_synthetic OR EXCLUDED.is_synthetic RETURNING id, name, email, phone, auth_provider AS "authProvider", auth_subject AS "authSubject", is_synthetic AS "isSynthetic", created_at AS "createdAt"`, [requireUserId(user.id), user.name || user.email || 'Rovva player', user.email || null, user.phone || null, user.authProvider || null, user.authSubject || null, Boolean(user.isSynthetic)]);
       await this.ensureWallet(user.id);
@@ -215,6 +253,10 @@ export function createPostgresStore({ connectionString = process.env.DATABASE_UR
       await query('INSERT INTO audit_events (id, action, entity_id, created_at, metadata) VALUES ($1,$2,$3,$4,$5::jsonb)', [id, action, entityId || event.quoteId || event.betId || 'request', createdAt || new Date().toISOString(), JSON.stringify({ schemaVersion: 1, ...details, ...(metadata || {}) })]);
       return event;
     },
+    paymentInvestigation(reference, access) { return readPaymentInvestigation(db, reference, access); },
+    reconciliationQueue(params, access) { return readReconciliationQueue(db, params, access); },
+    applyReconciliationCaseAction(input, role) { return applyReconciliationCaseAction(db, input, role); },
+    recordPaymentVerification(input) { return recordPaymentVerification(db, input); },
     async quote(id) { const result = await query(`SELECT q.id, q.version, q.odds, q.quoted_at AS "quotedAt", q.expires_at AS "expiresAt", m.event_id AS "eventId", m.id AS "marketId", m.type AS "marketType", m.period, m.line, s.id AS "selectionId", s.outcome, s.label AS "selectionLabel" FROM quotes q JOIN selections s ON s.id = q.selection_id JOIN markets m ON m.id = s.market_id WHERE q.id = $1`, [id]); const row = result.rows[0]; return row ? { ...row, odds: Number(row.odds), line: row.line == null ? null : Number(row.line) } : null; },
     async bets(userId) { userId = requireUserId(userId); const result = await query(`SELECT bets.id, bets.user_id AS "userId", bets.event_id AS "eventId", bets.quote_id AS "quoteId", bets.provider_bet_id AS "providerBetId", bets.idempotency_key AS "idempotencyKey", bets.request_fingerprint AS "requestFingerprint", bets.outcome, bets.market_id AS "marketId", bets.selection_id AS "selectionId", bets.market_type AS "marketType", bets.period, bets.line, bets.selection_label AS "selectionLabel", bets.odds, bets.stake_minor, bets.potential_return_minor, bets.status, bets.accepted_at, bets.updated_at, bets.settled_at, bets.settlement_reason, (SELECT credit_minor FROM settlements WHERE bet_id = bets.id AND result = 'cashed_out' ORDER BY created_at DESC LIMIT 1) AS "returnedAmountMinor" FROM bets WHERE bets.user_id = $1 ORDER BY bets.accepted_at DESC`, [userId]); return result.rows.map(mapBet); },
     async bet(id, userId) { userId = requireUserId(userId); const result = await query(`SELECT bets.id, bets.user_id AS "userId", bets.event_id AS "eventId", bets.quote_id AS "quoteId", bets.provider_bet_id AS "providerBetId", bets.idempotency_key AS "idempotencyKey", bets.request_fingerprint AS "requestFingerprint", bets.outcome, bets.market_id AS "marketId", bets.selection_id AS "selectionId", bets.market_type AS "marketType", bets.period, bets.line, bets.selection_label AS "selectionLabel", bets.odds, bets.stake_minor, bets.potential_return_minor, bets.status, bets.accepted_at, bets.updated_at, bets.settled_at, bets.settlement_reason, (SELECT credit_minor FROM settlements WHERE bet_id = bets.id AND result = 'cashed_out' ORDER BY created_at DESC LIMIT 1) AS "returnedAmountMinor" FROM bets WHERE bets.id = $1 AND bets.user_id = $2`, [id, userId]); return mapBet(result.rows[0]); },
@@ -260,14 +302,14 @@ export function createPostgresStore({ connectionString = process.env.DATABASE_UR
     },
     async chapaIntentByRef(txRef, userId) {
       userId = requireUserId(userId);
-      const result = await query(`SELECT ${INTENT_COLUMNS} FROM chapa_payment_intents WHERE tx_ref=$1 AND user_id=$2`, [txRef, userId]);
+      const result = await query(`SELECT ${INTENT_COLUMNS},(SELECT state FROM financial_transactions WHERE id=chapa_payment_intents.transaction_id) AS "financialState" FROM chapa_payment_intents WHERE tx_ref=$1 AND user_id=$2`, [txRef, userId]);
       return mapIntent(result.rows[0]);
     },
     async chapaIntentForProvider(txRef) {
-      const result = await query(`SELECT ${INTENT_COLUMNS} FROM chapa_payment_intents WHERE tx_ref=$1`, [txRef]);
+      const result = await query(`SELECT ${INTENT_COLUMNS},(SELECT state FROM financial_transactions WHERE id=chapa_payment_intents.transaction_id) AS "financialState" FROM chapa_payment_intents WHERE tx_ref=$1`, [txRef]);
       return mapIntent(result.rows[0]);
     },
-    async completeChapaIntent({ txRef, userId, status, providerReference, ledgerId, description, createdAt }) {
+    async completeChapaIntent({ txRef, userId, status, providerReference, ledgerId, description, createdAt, verificationDigest = null }) {
       userId = requireUserId(userId);
       return withTransaction(async (client) => {
         const intentResult = await client.query(`SELECT ${INTENT_COLUMNS} FROM chapa_payment_intents WHERE tx_ref=$1 AND user_id=$2 FOR UPDATE`, [txRef, userId]);
@@ -275,6 +317,11 @@ export function createPostgresStore({ connectionString = process.env.DATABASE_UR
         if (!intent) throw Object.assign(new Error('Payment reference not found.'), { statusCode: 404 });
         const amountMinor = Number(intent.amountMinor);
         const isDeposit = intent.direction === 'deposit';
+        if (verificationDigest) {
+          const observed = await client.query('SELECT id FROM payment_verifications WHERE transaction_id=$1 AND evidence_hash=$2', [intent.transactionId, verificationDigest]);
+          if (!observed.rows.length) throw Object.assign(new Error('Verification evidence does not belong to this transaction.'), { statusCode: 409 });
+        }
+        const verifiedTransition = (id, state, spec = {}) => transition(client, id, state, { ...spec, providerEventHash: verificationDigest });
         const balance = async () => fromMinorUnits((await readWallet(client, userId)).availableMinor);
         const settleIntent = async (intentStatus, extra = '') => {
           await client.query(`UPDATE chapa_payment_intents SET status=$2,provider_reference=COALESCE($3,provider_reference)${extra},updated_at=now() WHERE id=$1`, [intent.id, intentStatus, providerReference || null]);
@@ -285,7 +332,7 @@ export function createPostgresStore({ connectionString = process.env.DATABASE_UR
           return { duplicate: true, status: tx.state === TX_STATE.SUCCEEDED ? 'success' : 'failed', balance: await balance(), reconciliationRequired: true };
         };
         if (tx.state === TX_STATE.SUCCEEDED) return { duplicate: true, status: 'success', balance: await balance() };
-        if (tx.state === TX_STATE.RECONCILIATION_REQUIRED) return { duplicate: true, status: status === 'success' ? 'success' : 'pending', balance: await balance(), reconciliationRequired: true };
+        if (tx.state === TX_STATE.RECONCILIATION_REQUIRED) return { duplicate: true, status: 'pending', financialState: tx.state, balance: await balance(), reconciliationRequired: true };
         if ([TX_STATE.FAILED, TX_STATE.CANCELLED, TX_STATE.EXPIRED].includes(tx.state)) {
           // A provider that now says "success" for something we closed as failed is a discrepancy for a human, never an automatic credit.
           if (status === 'success') return reconcile('manual_review', { providerStatus: status, internalState: tx.state });
@@ -294,8 +341,8 @@ export function createPostgresStore({ connectionString = process.env.DATABASE_UR
 
         if (isDeposit) {
           if (status === 'success') {
-            if (tx.state === TX_STATE.CREATED) await transition(client, tx.id, TX_STATE.PENDING, { reason: 'verified by provider', createdAt });
-            await transition(client, tx.id, TX_STATE.SUCCEEDED, {
+            if (tx.state === TX_STATE.CREATED) await verifiedTransition(tx.id, TX_STATE.PENDING, { reason: 'verified by provider', createdAt });
+            await verifiedTransition(tx.id, TX_STATE.SUCCEEDED, {
               actor: 'provider', reason: 'Provider verified the payment', providerRef: providerReference || null, createdAt,
               legs: [{ account: 'provider_clearing:chapa', amountMinor: -amountMinor, type: 'provider_clearing', description }, { id: ledgerId, account: 'user_available', amountMinor, type: 'deposit', description }],
             });
@@ -303,11 +350,11 @@ export function createPostgresStore({ connectionString = process.env.DATABASE_UR
             return { duplicate: false, status: 'success', balance: await balance() };
           }
           if (status === 'failed') {
-            await transition(client, tx.id, TX_STATE.FAILED, { actor: 'provider', reason: 'Provider reported failure', createdAt });
+            await verifiedTransition(tx.id, TX_STATE.FAILED, { actor: 'provider', reason: 'Provider reported failure', createdAt });
             await settleIntent('failed');
             return { duplicate: false, status: 'failed', balance: await balance() };
           }
-          if (tx.state === TX_STATE.CREATED) await transition(client, tx.id, TX_STATE.PENDING, { actor: 'provider', createdAt });
+          if (tx.state === TX_STATE.CREATED) await verifiedTransition(tx.id, TX_STATE.PENDING, { actor: 'provider', createdAt });
           await settleIntent('pending');
           return { duplicate: false, status: 'pending', balance: await balance() };
         }
@@ -324,7 +371,7 @@ export function createPostgresStore({ connectionString = process.env.DATABASE_UR
         };
         if (status === 'success') {
           await reserve();
-          await transition(client, tx.id, TX_STATE.SUCCEEDED, {
+          await verifiedTransition(tx.id, TX_STATE.SUCCEEDED, {
             actor: 'provider', reason: 'Provider confirmed the payout', providerRef: providerReference || null, createdAt,
             legs: [{ account: 'user_held', amountMinor: -amountMinor, type: 'withdrawal_paid', description }, { account: 'provider_clearing:chapa', amountMinor, type: 'provider_clearing', description }],
           });
@@ -332,9 +379,9 @@ export function createPostgresStore({ connectionString = process.env.DATABASE_UR
           return { duplicate: false, status: 'success', balance: await balance() };
         }
         if (status === 'failed') {
-          if (tx.state === TX_STATE.CREATED) await transition(client, tx.id, TX_STATE.FAILED, { actor: 'provider', createdAt });
+          if (tx.state === TX_STATE.CREATED) await verifiedTransition(tx.id, TX_STATE.FAILED, { actor: 'provider', createdAt });
           else {
-            await transition(client, tx.id, TX_STATE.FAILED, {
+            await verifiedTransition(tx.id, TX_STATE.FAILED, {
               actor: 'provider', reason: 'Provider reported payout failure; funds released', createdAt,
               legs: [{ account: 'user_held', amountMinor: -amountMinor, type: 'withdrawal_release', description }, { id: ledgerId, account: 'user_available', amountMinor, type: 'withdrawal_refund', description: `${description} refund` }],
             });
@@ -342,7 +389,7 @@ export function createPostgresStore({ connectionString = process.env.DATABASE_UR
           await settleIntent('failed', ',funds_reserved=FALSE');
           return { duplicate: false, status: 'failed', balance: await balance() };
         }
-        if (tx.state === TX_STATE.HELD) await transition(client, tx.id, TX_STATE.SUBMITTED, { actor: 'provider', createdAt });
+        if (tx.state === TX_STATE.HELD) await verifiedTransition(tx.id, TX_STATE.SUBMITTED, { actor: 'provider', createdAt });
         await settleIntent('pending');
         return { duplicate: false, status: 'pending', balance: await balance() };
       });
