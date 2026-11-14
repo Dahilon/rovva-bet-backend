@@ -3,10 +3,22 @@ import { matchSettlementReceipt, settlementConflict } from './settlementDelivery
 import path from 'node:path';
 import { fromMinorUnits } from '../src/domain/money.js';
 import { FINGERPRINT_VERSION, OPERATION_KEY_PATTERN, normalizeBetScope } from './betOperations.js';
+import { paymentCaseAssignees, paymentStaffPermissions } from './security/paymentStaff.js';
 
 function requireUserId(userId) {
   if (typeof userId !== 'string' || !userId.trim()) throw new TypeError('userId is required for user-owned store operations.');
   return userId;
+}
+
+const SUPPORT_TOPICS = new Set(['bet', 'wallet', 'account', 'technical', 'responsible_play', 'casino', 'other']);
+function validateSupportRequest(input) {
+  const topic = String(input.topic || 'other');
+  const reason = String(input.reason || '').trim();
+  const message = String(input.message || '').trim();
+  if (!SUPPORT_TOPICS.has(topic)) throw Object.assign(new Error('Choose a valid support topic.'), { statusCode: 400, code: 'invalid_support_topic' });
+  if (reason.length < 1 || reason.length > 80) throw Object.assign(new Error('A support reason is required.'), { statusCode: 400, code: 'invalid_support_reason' });
+  if (message.length < 1 || message.length > 4000) throw Object.assign(new Error('Your support message must be between 1 and 4000 characters.'), { statusCode: 400, code: 'invalid_support_message' });
+  return { topic, reason, message, betId: input.betId ? String(input.betId) : null, transactionId: input.transactionId ? String(input.transactionId) : null, sourcePage: input.sourcePage ? String(input.sourcePage).slice(0, 120) : null, locale: input.locale === 'am' ? 'am' : 'en' };
 }
 
 export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE || 'server/data/rovva-dev.json', persist = true } = {}) {
@@ -16,15 +28,17 @@ export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE 
     wallets: [{ id: 'demo-wallet', userId: 'demo-user', currency: 'ETB', balanceMinor: 100000, heldMinor: 0, openingBalanceMinor: 100000 }],
     quotes: [], bets: [], betOperations: [], ledger: [], settlements: [], settlementReceipts: [],
     squads: [{ id: 'demo-squad', ownerId: 'demo-user', name: 'Demo Squad', description: 'Seeded squad for the Skip Login demo path.', visibility: 'public', avatarUrl: null, positionSharingMode: 'all', createdAt: '2026-09-27T12:00:00.000Z', updatedAt: '2026-09-27T12:00:00.000Z' }],
-    chapaPaymentIntents: [], reconciliationItems: [], webhookEvents: [], heldStakes: {},
+    chapaPaymentIntents: [], reconciliationItems: [], webhookEvents: [], paymentVerifications: [], heldStakes: {},
     squadMembers: [{ squadId: 'demo-squad', userId: 'demo-user', role: 'owner', createdAt: '2026-09-27T12:00:00.000Z' }],
     squadInvites: [], squadPosts: [], matchChatMessages: [], auditEvents: [],
-    marketPriceHistory: [], externalMarketLinks: [], sportsbookOddsSnapshots: [],
+    marketPriceHistory: [], externalMarketLinks: [], sportsbookOddsSnapshots: [], supportRequests: [], supportRequestActions: [],
   };
   let state = structuredClone(initial);
   if (persist && fs.existsSync(resolvedPath)) {
     try { state = { ...state, ...JSON.parse(fs.readFileSync(resolvedPath, 'utf8')) }; } catch { /* start with a clean demo store */ }
   }
+  state.supportRequests ||= [];
+  state.supportRequestActions ||= [];
   const save = () => {
     if (!persist) return;
     fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
@@ -106,6 +120,56 @@ export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE 
       return state.sportsbookOddsSnapshots.filter((row) => row.provider === provider && (!eventId || row.providerEventId === String(eventId))).slice(-limit);
     },
     user(userId) { userId = requireUserId(userId); return state.users.find((item) => item.id === userId) || null; },
+    createSupportRequest(input) {
+      const userId = requireUserId(input.userId);
+      const data = validateSupportRequest(input);
+      if (data.betId && !state.bets.some((bet) => bet.id === data.betId && bet.userId === userId)) throw Object.assign(new Error('The selected bet was not found for this account.'), { statusCode: 404, code: 'support_bet_not_found' });
+      if (data.transactionId) {
+        const walletId = state.wallets.find((wallet) => wallet.userId === userId)?.id;
+        const owned = state.ledger.some((entry) => entry.id === data.transactionId && entry.walletId === walletId)
+          || state.chapaPaymentIntents.some((intent) => intent.transactionId === data.transactionId && intent.userId === userId);
+        if (!owned) throw Object.assign(new Error('The selected transaction was not found for this account.'), { statusCode: 404, code: 'support_transaction_not_found' });
+      }
+      if (data.topic === 'bet' && !data.betId) throw Object.assign(new Error('Select the bet this request concerns.'), { statusCode: 400, code: 'support_bet_required' });
+      if (data.topic === 'wallet' && !data.transactionId) throw Object.assign(new Error('Select the transaction this request concerns.'), { statusCode: 400, code: 'support_transaction_required' });
+      const request = { id: input.id, userId, ...data, status: 'submitted', assignedTo: null, caseVersion: 0, createdAt: input.createdAt || new Date().toISOString(), updatedAt: input.createdAt || new Date().toISOString() };
+      state.supportRequests.unshift(request);
+      save();
+      return request;
+    },
+    supportRequests(userId) { userId = requireUserId(userId); return state.supportRequests.filter((item) => item.userId === userId).sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))); },
+    supportRequest(id, userId) { userId = requireUserId(userId); return state.supportRequests.find((item) => item.id === id && item.userId === userId) || null; },
+    supportQueue(params, { actorId, role }) {
+      if (!paymentStaffPermissions(role, actorId).view) throw Object.assign(new Error('Staff access required.'), { statusCode: 403, code: 'support_staff_forbidden' });
+      const status = params.get('status') || 'submitted';
+      const topic = params.get('topic') || '';
+      const assignee = params.get('assignee') || '';
+      const limit = Math.min(100, Math.max(1, Number(params.get('limit') || 50)));
+      let items = state.supportRequests.filter((item) => (status === 'all' || item.status === status) && (!topic || item.topic === topic) && (assignee === 'unassigned' ? !item.assignedTo : !assignee || assignee === 'me' && item.assignedTo === actorId || item.assignedTo === assignee));
+      return { schemaVersion: 1, items: items.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt))).slice(0, limit), assignees: paymentCaseAssignees(), filters: { status, topic, assignee, limit } };
+    },
+    supportCase(id, { actorId, role }) {
+      if (!paymentStaffPermissions(role, actorId).view) throw Object.assign(new Error('Staff access required.'), { statusCode: 403, code: 'support_staff_forbidden' });
+      const request = state.supportRequests.find((item) => item.id === id);
+      return request ? { request, actions: state.supportRequestActions.filter((action) => action.requestId === id).sort((a, b) => a.caseVersion - b.caseVersion) } : null;
+    },
+    applySupportCaseAction(input, role) {
+      const permission = input.kind === 'assignment' ? 'assign' : 'comment';
+      if (!paymentStaffPermissions(role, input.actorId)[permission]) throw Object.assign(new Error('Your staff role cannot perform this support action.'), { statusCode: 403, code: 'support_action_forbidden' });
+      const request = state.supportRequests.find((item) => item.id === input.requestId);
+      if (!request) throw Object.assign(new Error('Support request not found.'), { statusCode: 404, code: 'support_request_not_found' });
+      const duplicate = state.supportRequestActions.find((action) => action.requestId === input.requestId && action.actorId === input.actorId && action.idempotencyKey === input.idempotencyKey);
+      if (duplicate) return { duplicate: true, action: duplicate, request };
+      if (!['note', 'assignment', 'status'].includes(input.kind)) throw Object.assign(new Error('Invalid support action.'), { statusCode: 400, code: 'invalid_support_case_action' });
+      if (input.kind === 'assignment' && !paymentCaseAssignees().some((item) => item.id === input.assigneeId)) throw Object.assign(new Error('Choose an eligible staff assignee.'), { statusCode: 400, code: 'invalid_assignee' });
+      if (input.kind === 'status' && !['submitted', 'in_review', 'needs_information', 'resolved'].includes(input.nextStatus)) throw Object.assign(new Error('Choose a valid support status.'), { statusCode: 400, code: 'invalid_support_status' });
+      const action = { id: input.id, requestId: input.requestId, actorId: input.actorId, kind: input.kind, body: input.kind === 'note' ? String(input.body || '').trim() : null, assigneeId: input.kind === 'assignment' ? input.assigneeId : null, nextStatus: input.kind === 'status' ? input.nextStatus : null, caseVersion: Number(request.caseVersion || 0) + 1, createdAt: new Date().toISOString(), idempotencyKey: input.idempotencyKey };
+      if (input.kind === 'note' && !action.body) throw Object.assign(new Error('A note is required.'), { statusCode: 400, code: 'invalid_support_note' });
+      request.caseVersion = action.caseVersion; request.updatedAt = action.createdAt;
+      if (action.kind === 'assignment') request.assignedTo = action.assigneeId;
+      if (action.kind === 'status') request.status = action.nextStatus;
+      state.supportRequestActions.push(action); save(); return { duplicate: false, action, request };
+    },
     upsertUser(user) {
       const current = state.users.find((item) => item.id === user.id);
       const next = { id: requireUserId(user.id), name: user.name || user.email || 'Rovva player', email: user.email || null, phone: user.phone || null, authProvider: user.authProvider || null, authSubject: user.authSubject || null, isSynthetic: Boolean(current?.isSynthetic || user.isSynthetic), createdAt: current?.createdAt || new Date().toISOString() };
@@ -304,16 +368,27 @@ export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE 
       }
       return { flagged: Boolean(intent), unknownReference: !intent, id };
     },
-    recordWebhookEvent({ provider = 'chapa', eventHash }) {
+    paymentInvestigation() { throw Object.assign(new Error('Payment investigation requires PostgreSQL evidence storage.'), { statusCode: 503 }); },
+    reconciliationQueue() { throw Object.assign(new Error('Reconciliation queue requires PostgreSQL evidence storage.'), { statusCode: 503 }); },
+    applyReconciliationCaseAction() { throw Object.assign(new Error('Case history requires PostgreSQL evidence storage.'), { statusCode: 503 }); },
+    recordPaymentVerification({ txRef, userId, evidence }) {
+      const intent = this.chapaIntentByRef(txRef, userId);
+      if (!intent) throw Object.assign(new Error('Payment reference not found.'), { statusCode: 404 });
+      state.paymentVerifications ||= [];
+      let row = state.paymentVerifications.find(item => item.intentId === intent.id && item.digest === evidence.digest);
+      if (!row) { row = { id: String(state.paymentVerifications.length + 1), intentId: intent.id, digest: evidence.digest, snapshot: structuredClone(evidence.snapshot), observedAt: new Date().toISOString() }; state.paymentVerifications.push(row); save(); }
+      return { id: row.id, digest: row.digest };
+    },
+    recordWebhookEvent({ provider = 'chapa', eventHash, signatureValid = false }) {
       const key = `${provider}:${eventHash}`;
       const seen = state.webhookEvents.find((item) => item.key === key);
       if (seen) return { first: false, id: seen.id, processed: seen.processed };
-      const record = { key, id: state.webhookEvents.length + 1, processed: false };
+      const record = { key, id: state.webhookEvents.length + 1, provider, eventHash, signatureValid: Boolean(signatureValid), processed: false, transactionId: null, result: null };
       state.webhookEvents.push(record);
       save();
       return { first: true, id: record.id, processed: false };
     },
-    finishWebhookEvent(id) { const record = state.webhookEvents.find((item) => item.id === id); if (record) { record.processed = true; save(); } },
+    finishWebhookEvent(id, { result = null, transactionId = null } = {}) { const record = state.webhookEvents.find((item) => item.id === id); if (record) { record.processed = true; record.result = result; record.transactionId = transactionId; save(); } },
     reconciliationItems({ status = 'open', limit = 100 } = {}) { return state.reconciliationItems.filter((item) => item.status === status).slice(0, limit); },
     resolveReconciliationItem({ id, resolution, resolvedBy, note }) {
       if (!['resolved', 'dismissed'].includes(resolution)) throw Object.assign(new Error('Resolution must be "resolved" or "dismissed".'), { statusCode: 400 });
