@@ -2,10 +2,17 @@ const is = (method, expected) => method === expected;
 const match = (path, pattern) => pattern.test(path);
 
 const accountRoutes = [
+  (method, path) => is(method, 'GET') && path === '/api/operator/reconciliation/queue',
+  (method, path) => is(method, 'POST') && /^\/api\/operator\/reconciliation\/[^/]+\/(?:notes|assignment)$/.test(path),
+  (method, path) => is(method, 'GET') && path === '/api/operator/payments/investigation',
+  (method, path) => is(method, 'GET') && (path === '/api/operator/support/queue' || /^\/api\/operator\/support\/requests\/[^/]+$/.test(path)),
+  (method, path) => is(method, 'POST') && /^\/api\/operator\/support\/requests\/[^/]+\/(?:notes|assignment|status)$/.test(path),
   (method, path) => is(method, 'GET') && /^\/api\/bet-operations\/[^/]+$/.test(path),
   (method, path) => is(method, 'POST') && /^\/api\/bet-operations\/[^/]+\/cancel$/.test(path),
   (method, path) => ['GET', 'POST'].includes(method) && /^\/api\/wallet\/simulation\/payments(?:\/[^/]+(?:\/resolve)?)?$/.test(path),
   (method, path) => is(method, 'GET') && path === '/api/auth/me',
+  (method, path) => is(method, 'GET') && (path === '/api/support/requests' || /^\/api\/support\/requests\/[^/]+$/.test(path)),
+  (method, path) => is(method, 'POST') && path === '/api/support/requests',
   (method, path) => is(method, 'POST') && path === '/api/quotes',
   (method, path) => ['GET', 'POST'].includes(method) && path === '/api/bets',
   (method, path) => match(path, /^\/api\/bets\/[^/]+(?:\/cashout(?:\/quote)?|\/settle)?$/) && ['GET', 'POST'].includes(method),
