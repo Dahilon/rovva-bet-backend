@@ -1,3 +1,5 @@
+import { syntheticSportsFixtures } from './syntheticSportsFixtures.js';
+
 export const events = [
   { id: 'st-george-bunna', provider: 'mock', providerEventId: 'mock-st-george-bunna', league: 'Ethiopia Premier League', country: 'Ethiopia', startsAt: 'Today · 18:00', scheduledAt: '2026-09-27T18:00:00.000Z', status: 'scheduled', home: 'St. George', away: 'Ethiopia Bunna', markets: 12, odds: { home: '2.10', draw: '3.20', away: '2.75' } },
   { id: 'al-ahly-esperance', provider: 'mock', providerEventId: 'mock-al-ahly-esperance', league: 'CAF Champions League', country: 'Africa', startsAt: "Live · 62'", scheduledAt: '2026-09-27T16:00:00.000Z', status: 'live', score: '1–1', home: 'Al Ahly', away: 'Esperance', markets: 18, odds: { home: '1.95', draw: '2.90', away: '3.60' } },
@@ -19,6 +21,7 @@ export const events = [
   { id: 'ajax-feyenoord', provider: 'mock', providerEventId: 'mock-ajax-feyenoord', league: 'Eredivisie', country: 'Netherlands', startsAt: 'Sunday · 15:30', scheduledAt: '2026-10-04T15:30:00.000Z', status: 'scheduled', home: 'Ajax', away: 'Feyenoord', markets: 22, odds: { home: '2.40', draw: '3.25', away: '2.74' } },
   { id: 'porto-sporting', provider: 'mock', providerEventId: 'mock-porto-sporting', league: 'Primeira Liga', country: 'Portugal', startsAt: 'Sunday · 21:30', scheduledAt: '2026-10-04T21:30:00.000Z', status: 'scheduled', home: 'Porto', away: 'Sporting CP', markets: 21, odds: { home: '2.18', draw: '3.15', away: '3.15' } },
   { id: 'city-arsenal', provider: 'mock', providerEventId: 'mock-city-arsenal', league: 'Premier League', country: 'England', startsAt: 'Today · 20:00', scheduledAt: '2026-09-27T20:00:00.000Z', status: 'scheduled', home: 'Manchester City', away: 'Arsenal', markets: 41, odds: { home: '1.85', draw: '3.55', away: '4.10' } },
+  ...syntheticSportsFixtures,
 ];
 
 export const shelves = [
