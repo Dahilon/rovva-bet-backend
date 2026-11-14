@@ -77,12 +77,12 @@ test('a reversal opens an item, pauses that user\'s withdrawals, and resolving i
   const listed = await request(handler, 'GET', '/api/operator/reconciliation');
   assert.equal(listed.body.items.length, 1);
   const noNote = await request(handler, 'POST', `/api/operator/reconciliation/${encodeURIComponent(items[0].id)}/resolve`, { resolution: 'resolved' }, json());
-  assert.equal(noNote.statusCode, 400);
+  assert.equal(noNote.statusCode, 403);
   const resolved = await request(handler, 'POST', `/api/operator/reconciliation/${encodeURIComponent(items[0].id)}/resolve`, { resolution: 'dismissed', note: 'Chapa confirmed the refund was for a different test payment.' }, json());
-  assert.equal(resolved.statusCode, 200);
-  assert.equal(resolved.body.status, 'dismissed');
+  assert.equal(resolved.statusCode, 403, 'legacy operator membership cannot bypass resolution controls');
+  await store.resolveReconciliationItem({ id: items[0].id, resolution: 'dismissed', resolvedBy: 'fixture', note: 'Trusted JSON fixture only; HTTP resolution requires PostgreSQL.' });
   const again = await request(handler, 'POST', `/api/operator/reconciliation/${encodeURIComponent(items[0].id)}/resolve`, { resolution: 'resolved', note: 'second click' }, json());
-  assert.equal(again.body.alreadyClosed, true, 'resolving twice changes nothing');
+  assert.equal(again.statusCode, 403);
 
   session.user = { id: 'demo-user' };
   assert.equal((await request(handler, 'GET', '/api/wallet')).body.wallet.withdrawalsBlocked, false);
