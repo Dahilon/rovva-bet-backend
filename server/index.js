@@ -330,12 +330,16 @@ export function createRovvaRequestHandler(options = {}) {
         return json(res, 200, { received: true, status: result.status, reconciliationRequired: Boolean(result.reconciliationRequired), duplicate: result.duplicate, realMoneyEnabled: false });
       }
       const authUser = await authenticate(req);
-      if (authUser) await store.upsertUser({ id: authUser.id, name: authUser.user_metadata?.full_name || authUser.user_metadata?.name || authUser.email || 'Rovva player', email: authUser.email, phone: authUser.phone, authProvider: authUser.app_metadata?.provider || 'oauth', authSubject: authUser.id });
+      if (authUser) {
+        await store.upsertUser({ id: authUser.id, name: authUser.user_metadata?.full_name || authUser.user_metadata?.name || authUser.email || 'Rovva player', email: authUser.email, phone: authUser.phone, authProvider: authUser.app_metadata?.provider || 'oauth', authSubject: authUser.id, preserveName: true });
+      }
       req.authUser = authUser || null;
       let principal = null;
       if (routeClass === 'account' || routeClass === 'simulation-internal') principal = resolveRequestPrincipal(req);
       else if (routeClass === 'public') principal = optionalRequestPrincipal(req);
-      if (principal?.kind === 'development') await store.upsertUser({ id: principal.userId, name: 'Development account', authProvider: 'development', isSynthetic: true });
+      if (principal?.kind === 'development') {
+        await store.upsertUser({ id: principal.userId, name: 'Demo Player', authProvider: 'development', isSynthetic: true, preserveName: true });
+      }
       req.principal = principal;
       if (req.method === 'GET' && url.pathname === '/api/operator/reconciliation/queue') {
         res.privateEvidence = true;
@@ -356,6 +360,24 @@ export function createRovvaRequestHandler(options = {}) {
         if (!role) throw forbidden('Support queue requires staff access.');
         return json(res, 200, await store.supportQueue(url.searchParams, { actorId: principal.userId, role }));
       }
+      if (req.method === 'GET' && url.pathname === '/api/operator/squads/reports') {
+        res.privateEvidence = true;
+        const role = paymentStaffRole(principal);
+        if (!role) throw forbidden('Squad reports require staff access.');
+        const status = ['open', 'reviewed', 'dismissed'].includes(url.searchParams.get('status')) ? url.searchParams.get('status') : 'open';
+        return json(res, 200, { reports: await store.squadReports(status) });
+      }
+      const squadReportReview = url.pathname.match(/^\/api\/operator\/squads\/reports\/([^/]+)\/review$/);
+      if (req.method === 'POST' && squadReportReview) {
+        res.privateEvidence = true;
+        const role = paymentStaffRole(principal);
+        if (!['support', 'finance'].includes(role)) throw forbidden('Only support staff can review squad reports.');
+        const body = await readBody(req);
+        if (!['hide', 'dismiss'].includes(body.decision)) return json(res, 400, { error: 'Choose hide or dismiss.' });
+        const report = await store.reviewSquadReport(decodeURIComponent(squadReportReview[1]), principal.userId, body.decision, now());
+        if (!report) throw notFound('Report not found.');
+        return json(res, 200, { report });
+      }
       const supportCaseMatch = url.pathname.match(/^\/api\/operator\/support\/requests\/([^/]+)$/);
       if (supportCaseMatch && req.method === 'GET') {
         res.privateEvidence = true;
@@ -375,6 +397,15 @@ export function createRovvaRequestHandler(options = {}) {
         const kind = supportActionMatch[2] === 'notes' ? 'note' : supportActionMatch[2] === 'assignment' ? 'assignment' : 'status';
         const result = await store.applySupportCaseAction({ ...body, id: idFactory('SUP-ACT'), requestId: decodeURIComponent(supportActionMatch[1]), actorId: principal.userId, kind, idempotencyKey: req.headers['idempotency-key'] }, role);
         return json(res, result.duplicate ? 200 : 201, result);
+      }
+      const supportReplyMatch = url.pathname.match(/^\/api\/operator\/support\/requests\/([^/]+)\/reply$/);
+      if (supportReplyMatch && req.method === 'POST') {
+        res.privateEvidence = true;
+        const role = paymentStaffRole(principal);
+        if (!role) throw forbidden('Support replies require staff access.');
+        const body = await readBody(req);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) return json(res, 400, { error: 'Support reply must be a JSON object.', code: 'invalid_support_reply' });
+        return json(res, 201, await store.addSupportStaffReply({ id: idFactory('SUP-MSG'), requestId: decodeURIComponent(supportReplyMatch[1]), actorId: principal.userId, body: body.body }, role));
       }
       const caseAction = url.pathname.match(/^\/api\/operator\/reconciliation\/([^/]+)\/(notes|assignment|resolve)$/);
       if (req.method === 'POST' && caseAction) {
@@ -410,6 +441,20 @@ export function createRovvaRequestHandler(options = {}) {
         const request = await store.supportRequest(decodeURIComponent(supportRequestMatch[1]), userId);
         if (!request) return json(res, 404, { error: 'Support request not found.', code: 'support_request_not_found' });
         return json(res, 200, { request: publicSupportRequest(request) });
+      }
+      const supportMessageMatch = url.pathname.match(/^\/api\/support\/requests\/([^/]+)\/messages$/);
+      if (req.method === 'POST' && supportMessageMatch) {
+        const body = await readBody(req);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) return json(res, 400, { error: 'Support message must be a JSON object.', code: 'invalid_support_message' });
+        const message = await store.addSupportCustomerMessage({ requestId: decodeURIComponent(supportMessageMatch[1]), userId, id: idFactory('SUP-MSG'), body: body.body, createdAt: now() });
+        return json(res, 201, { message });
+      }
+      if (url.pathname === '/api/notifications' && req.method === 'GET') return json(res, 200, { notifications: await store.notifications(userId) });
+      const notificationReadMatch = url.pathname.match(/^\/api\/notifications\/([^/]+)\/read$/);
+      if (notificationReadMatch && req.method === 'POST') {
+        const notification = await store.markNotificationRead(decodeURIComponent(notificationReadMatch[1]), userId);
+        if (!notification) return json(res, 404, { error: 'Notification not found.', code: 'notification_not_found' });
+        return json(res, 200, { notification });
       }
       if (url.pathname.startsWith('/api/wallet/simulation/payments')) {
         if (!paymentSimulator || principal?.kind !== 'development') return json(res, 403, { error: 'Internal payment simulation requires a development account and an enabled test backend.' });
@@ -542,8 +587,17 @@ export function createRovvaRequestHandler(options = {}) {
       }
       if (req.method === 'GET' && url.pathname === '/api/auth/me') {
         if (!principal) requireAuthenticatedUser(authUser);
-        if (principal.kind === 'development') return json(res, 200, { user: { id: principal.userId, email: null, phone: null, userMetadata: { name: 'Development account · fake ETB' }, kind: principal.kind } });
-        return json(res, 200, { user: { id: authUser.id, email: authUser.email || null, phone: authUser.phone || null, userMetadata: authUser.user_metadata || {}, kind: principal.kind } });
+        const account = await store.user?.(principal.userId);
+        return json(res, 200, { user: { id: principal.userId, email: authUser?.email || null, phone: authUser?.phone || null, name: account?.name || 'Rovva player', userMetadata: { ...(authUser?.user_metadata || {}), name: account?.name || 'Rovva player' }, kind: principal.kind } });
+      }
+      if (req.method === 'PATCH' && url.pathname === '/api/auth/profile') {
+        const body = await readBody(req);
+        if (typeof body.name !== 'string') return json(res, 400, { error: 'Enter a display name.' });
+        const name = body.name.trim().replace(/\s+/g, ' ');
+        if (name.length < 2 || name.length > 40 || /[\u0000-\u001f\u007f]/u.test(name)) return json(res, 400, { error: 'Display name must be 2 to 40 characters.' });
+        const account = await store.updateUserName(principal.userId, name);
+        if (!account) return json(res, 404, { error: 'Account not found.' });
+        return json(res, 200, { user: account });
       }
       if (req.method === 'GET' && url.pathname === '/health') return json(res, 200, { ok: true, realMoneyEnabled: REAL_MONEY_ENABLED, provider: provider.name });
       if (req.method === 'GET' && url.pathname === '/api/market-data/providers') return json(res, 200, { providers: marketDataProviderInfo() });
@@ -861,6 +915,29 @@ export function createRovvaRequestHandler(options = {}) {
         await loadSquadForViewer(store, parts[2], userId);
         return json(res, 200, { members: await store.squadMembers(parts[2]) });
       }
+      if (parts[0] === 'api' && parts[1] === 'squads' && parts[2] && parts[3] === 'controls') {
+        const { membership } = await loadSquadForViewer(store, parts[2], userId);
+        if (!membership) throw forbidden('Only squad members can manage chat controls.');
+        if (req.method === 'GET' && parts.length === 4) return json(res, 200, { controls: await store.squadControls(parts[2], userId) });
+        if (parts.length === 6 && ['POST', 'DELETE'].includes(req.method) && ['block', 'mute'].includes(parts[5])) {
+          const targetId = decodeURIComponent(parts[4]);
+          if (targetId === userId) return json(res, 400, { error: 'You cannot control your own messages.' });
+          if (!await store.squadMembership(parts[2], targetId)) throw notFound('Squad member not found.');
+          return json(res, 200, await store.setSquadControl(parts[2], userId, targetId, parts[5], req.method === 'POST'));
+        }
+      }
+      if (req.method === 'POST' && parts[0] === 'api' && parts[1] === 'squads' && parts[2] && parts[3] === 'chat' && parts[4] && parts[5] === 'reports' && parts.length === 6) {
+        const { membership } = await loadSquadForViewer(store, parts[2], userId);
+        if (!membership) throw forbidden('Only squad members can report messages.');
+        const post = await store.squadPost(parts[2], decodeURIComponent(parts[4]));
+        if (!post || post.hiddenAt) throw notFound('Message not found.');
+        if (post.userId === userId) return json(res, 400, { error: 'You cannot report your own message.' });
+        const body = await readBody(req);
+        const reason = String(body.reason || '').trim();
+        if (!reason || reason.length > 500) return json(res, 400, { error: 'Give a reason of up to 500 characters.' });
+        const report = await store.reportSquadPost({ id: idFactory('squad-report'), squadId: parts[2], postId: post.id, reporterId: userId, reason, createdAt: now() });
+        return json(res, 201, { report: { id: report.id, status: report.status } });
+      }
       if (parts[0] === 'api' && parts[1] === 'squads' && parts[2] && parts[3] === 'members' && parts[4] && parts.length === 5) {
         const { squad, membership } = await loadSquadForViewer(store, parts[2], userId);
         const targetUserId = decodeURIComponent(parts[4]);
@@ -885,15 +962,33 @@ export function createRovvaRequestHandler(options = {}) {
         const actingRole = squad.ownerId === userId ? 'owner' : membership?.role;
         if (actingRole !== 'owner' && actingRole !== 'admin') throw forbidden('Only the owner or an admin can create invites.');
         const code = randomUUID().slice(0, 8).toUpperCase();
-        const invite = await store.createSquadInvite({ id: idFactory('invite'), squadId: parts[2], code, createdBy: userId, createdAt: now() });
+        const invite = await store.createSquadInvite({ id: idFactory('invite'), squadId: parts[2], code, createdBy: userId, createdAt: now(), expiresAt: new Date(Date.now() + 7 * 86400000).toISOString() });
         return json(res, 201, { invite });
+      }
+      if (req.method === 'GET' && parts[0] === 'api' && parts[1] === 'squads' && parts[2] && parts[3] === 'invites' && parts.length === 4) {
+        const { squad, membership } = await loadSquadForViewer(store, parts[2], userId);
+        const actingRole = squad.ownerId === userId ? 'owner' : membership?.role;
+        if (actingRole !== 'owner' && actingRole !== 'admin') throw forbidden('Only the owner or an admin can view invites.');
+        return json(res, 200, { invites: await store.listSquadInvites(parts[2]) });
+      }
+      if (req.method === 'DELETE' && parts[0] === 'api' && parts[1] === 'squads' && parts[2] && parts[3] === 'invites' && parts[4] && parts.length === 5) {
+        const { squad, membership } = await loadSquadForViewer(store, parts[2], userId);
+        const actingRole = squad.ownerId === userId ? 'owner' : membership?.role;
+        if (actingRole !== 'owner' && actingRole !== 'admin') throw forbidden('Only the owner or an admin can revoke invites.');
+        const invite = await store.revokeSquadInvite(parts[2], decodeURIComponent(parts[4]));
+        if (!invite) throw notFound('Invite not found.');
+        return json(res, 200, { invite });
       }
       if (parts[0] === 'api' && parts[1] === 'squads' && parts[2] && parts.length === 4 && ['chat', 'positions'].includes(parts[3])) {
         const { squad, membership } = await loadSquadForViewer(store, parts[2], userId);
         if (parts[3] === 'chat' && req.method === 'GET') {
           const after = Math.max(0, Number.parseInt(url.searchParams.get('after') || '0', 10) || 0);
           const limit = Math.min(100, Math.max(1, Number.parseInt(url.searchParams.get('limit') || '50', 10) || 50));
-          const messages = (await store.listSquadPosts(parts[2], { after, limit })).map((post) => localize(post, languageFrom(url)));
+          const controls = userId && membership ? await store.squadControls(parts[2], userId) : [];
+          const hiddenAuthors = new Set(controls.filter((row) => ['block', 'mute'].includes(row.kind)).map((row) => row.targetUserId));
+          const messages = (await store.listSquadPosts(parts[2], { after, limit })).map((post) => post.hiddenAt || hiddenAuthors.has(post.userId)
+            ? { id: post.id, seq: post.seq, squadId: parts[2], body: 'Message hidden', hidden: true, createdAt: post.createdAt }
+            : localize(post, languageFrom(url)));
           return json(res, 200, { messages, cursor: messages.length ? messages.at(-1).seq : after });
         }
         if (parts[3] === 'positions' && req.method === 'GET') return json(res, 200, { positions: await store.squadPositions(parts[2]) });
@@ -902,6 +997,8 @@ export function createRovvaRequestHandler(options = {}) {
           const body = await readBody(req);
           const message = String(body.body || '').trim();
           if (!message) return json(res, 400, { error: 'Message is required.' });
+          const minuteAgo = new Date(Date.now() - 60_000).toISOString();
+          if (await store.recentSquadPostCount(parts[2], userId, minuteAgo) >= 20) return json(res, 429, { error: 'Too many squad messages. Try again shortly.' });
           let betId = body.betId || null;
           if (betId) {
             const bet = await store.bet(betId, userId);
