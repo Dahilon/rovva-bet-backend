@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { readJson, writeJson } from '../src/history/archive.js';
+import { eventTeamColors, extractTeamColors, validColor } from './teamColors.js';
 
 export const normalize = value => String(value || '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/&/g, 'and').replace(/[^a-z0-9]/g, '');
 // Explicit competition mapping keeps identical team names in different sports apart.
@@ -41,10 +42,13 @@ export function createTeamAssets(directory = process.env.ROVVA_ASSET_DIR || 'ser
   function enrich(event) {
     if (!event) return event;
     reload();
+    const keys = ['home', 'away'].map(side => teamKey(event, event[side]));
+    const colors = eventTeamColors(registry.teams[keys[0]]?.colors, registry.teams[keys[1]]?.colors);
     return { ...event, participants: ['home', 'away'].map(side => {
       const existing = event.participants?.find(p => p.side === side);
       const key = teamKey(event, event[side]);
-      return { ...existing, id: existing?.id || key, side, name: event[side], asset: registry.teams[key]?.asset || existing?.asset || null };
+      return { ...existing, id: existing?.id || key, side, name: event[side], asset: registry.teams[key]?.asset || existing?.asset || null,
+        color: colors[side], colors: registry.teams[key]?.colors || null };
     }) };
   }
   return {
@@ -52,6 +56,30 @@ export function createTeamAssets(directory = process.env.ROVVA_ASSET_DIR || 'ser
     get(key) { reload(); return registry.teams[key]; },
     save(key, record) {
       reload(); registry.teams[key] = record; writeJson(file, registry); modified = fs.statSync(file).mtimeMs;
+    },
+    async ensureColors(key, override = null) {
+      reload();
+      const record = registry.teams[key];
+      if (!record) return null;
+      if (validColor(override?.primary)) {
+        const colors = { primary: override.primary.toUpperCase(), secondary: validColor(override.secondary) ? override.secondary.toUpperCase() : null, method: 'curated' };
+        if (JSON.stringify(record.colors) !== JSON.stringify(colors)) this.save(key, { ...record, colors });
+        return colors;
+      }
+      if (record.colors?.method === 'curated' && validColor(record.colors.primary)) return record.colors;
+      const url = record?.asset?.verified && record.asset.url;
+      if (!url?.startsWith('/api/team-assets/')) return null;
+      if (record.colors?.assetUrl === url && validColor(record.colors.primary)) return record.colors;
+      const reused = Object.values(registry.teams).find(team => team.asset?.url === url && team.colors?.assetUrl === url && validColor(team.colors.primary))?.colors;
+      if (reused) { this.save(key, { ...record, colors: reused }); return reused; }
+      const filename = url.split('/').at(-1);
+      const filePath = this.image(filename);
+      if (!filePath) return null;
+      const palette = await extractTeamColors(fs.readFileSync(filePath));
+      if (!palette) return null;
+      const colors = { ...palette, assetUrl: url };
+      this.save(key, { ...record, colors });
+      return colors;
     },
     remember(events) {
       let changed = false;
