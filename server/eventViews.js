@@ -1,5 +1,7 @@
 // Response shapes for event endpoints. The list is polled constantly on metered mobile data, so it carries only
 // what cards need; the full history and markets are served by the single-event endpoint.
+import { demoProbabilityHistory } from './demoHistory.js';
+
 const LIST_HISTORY_BUCKETS = 24;
 const roundTo = (value, places = 2) => Math.round(value * 10 ** places) / 10 ** places;
 
@@ -38,5 +40,13 @@ export function toListEvent(event) {
 }
 
 export function toDetailEvent(event) {
+  if (event.provider === 'mock' && !Array.isArray(event.probabilityHistory)) {
+    return {
+      ...event,
+      historyKind: 'synthetic',
+      historySource: 'Synthetic demo history for interface testing only',
+      probabilityHistory: demoProbabilityHistory(event),
+    };
+  }
   return { ...event, probabilityHistory: roundHistory(event.probabilityHistory) };
 }
