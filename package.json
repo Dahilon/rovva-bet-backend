@@ -4,7 +4,9 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
+    "dev": "node scripts/dev-demo.mjs",
     "logos:import": "node --env-file-if-exists=.env server/importTeamLogos.js",
+    "colors:backfill": "node --env-file-if-exists=.env server/backfillTeamColors.js",
     "history:verify": "node --env-file-if-exists=.env server/verifyHistory.js",
     "history:import": "node --env-file-if-exists=.env server/importHistory.js",
     "assets:import": "node --env-file-if-exists=.env server/importAssets.js",
