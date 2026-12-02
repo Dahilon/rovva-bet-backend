@@ -2,7 +2,7 @@ import { Pool } from 'pg';
 import { readPaymentInvestigation } from './paymentInvestigation.js';
 import { readReconciliationQueue } from './reconciliationQueue.js';
 import { applyReconciliationCaseAction } from './reconciliationCaseActions.js';
-import { readSupportQueue, readSupportCase, applySupportCaseAction } from './supportCaseActions.js';
+import { readSupportQueue, readSupportCase, applySupportCaseAction, addSupportStaffReply } from './supportCaseActions.js';
 import { recordPaymentVerification } from './paymentVerification.js';
 import { matchSettlementReceipt, settlementConflict } from './settlementDelivery.js';
 import { fromMinorUnits } from '../src/domain/money.js';
@@ -207,14 +207,22 @@ export function createPostgresStore({ connectionString = process.env.DATABASE_UR
       return result.rows[0];
     },
     async supportRequests(userId) { userId = requireUserId(userId); const result = await query(`SELECT id, user_id AS "userId", topic, reason, message, status, bet_id AS "betId", transaction_id AS "transactionId", source_page AS "sourcePage", locale, created_at AS "createdAt", updated_at AS "updatedAt" FROM support_requests WHERE user_id = $1 ORDER BY created_at DESC, id DESC`, [userId]); return result.rows; },
-    async supportRequest(id, userId) { userId = requireUserId(userId); const result = await query(`SELECT id, user_id AS "userId", topic, reason, message, status, bet_id AS "betId", transaction_id AS "transactionId", source_page AS "sourcePage", locale, created_at AS "createdAt", updated_at AS "updatedAt" FROM support_requests WHERE id = $1 AND user_id = $2`, [id, userId]); return result.rows[0] || null; },
+    async supportRequest(id, userId) { userId = requireUserId(userId); const result = await query(`SELECT id, user_id AS "userId", topic, reason, message, status, bet_id AS "betId", transaction_id AS "transactionId", source_page AS "sourcePage", locale, created_at AS "createdAt", updated_at AS "updatedAt" FROM support_requests WHERE id = $1 AND user_id = $2`, [id, userId]); const request = result.rows[0] || null; if (!request) return null; const messages = (await query(`SELECT id, author_type AS "authorType", author_id AS "authorId", body, created_at AS "createdAt" FROM support_request_messages WHERE request_id=$1 ORDER BY created_at,id`, [id])).rows; return { ...request, messages: messages.map(({ authorId: _authorId, ...message }) => message) }; },
+    async addSupportCustomerMessage({ requestId, userId, id, body, createdAt }) { userId = requireUserId(userId); const request = (await query('SELECT id FROM support_requests WHERE id=$1 AND user_id=$2', [requestId, userId])).rows[0]; if (!request) throw Object.assign(new Error('Support request not found.'), { statusCode: 404, code: 'support_request_not_found' }); const message = String(body || '').trim(); if (!message || message.length > 4000) throw Object.assign(new Error('Message must be between 1 and 4000 characters.'), { statusCode: 400, code: 'invalid_support_message' }); const result = await query(`INSERT INTO support_request_messages (id,request_id,author_type,author_id,body,created_at) VALUES ($1,$2,'customer',$3,$4,$5) RETURNING id,author_type AS "authorType",body,created_at AS "createdAt"`, [id, requestId, userId, message, createdAt || new Date().toISOString()]); await query('UPDATE support_requests SET updated_at=now(),status=CASE WHEN status=\'needs_information\' THEN \'in_review\' ELSE status END WHERE id=$1', [requestId]); return result.rows[0]; },
+    async notifications(userId) { userId = requireUserId(userId); const result = await query(`SELECT id,kind,title,body,request_id AS "requestId",read_at AS "readAt",created_at AS "createdAt" FROM notifications WHERE user_id=$1 ORDER BY created_at DESC,id DESC LIMIT 50`, [userId]); return result.rows; },
+    async markNotificationRead(id, userId) { userId = requireUserId(userId); const result = await query(`UPDATE notifications SET read_at=COALESCE(read_at,now()) WHERE id=$1 AND user_id=$2 RETURNING id,read_at AS "readAt"`, [id, userId]); return result.rows[0] || null; },
     supportQueue(params, access) { return readSupportQueue(db, params, access); },
     supportCase(id, access) { return readSupportCase(db, id, access); },
+    addSupportStaffReply(input, role) { return addSupportStaffReply(db, input, role); },
     applySupportCaseAction(input, role) { return applySupportCaseAction(db, input, role); },
     async upsertUser(user) {
-      const result = await query(`INSERT INTO users (id, name, email, phone, auth_provider, auth_subject, is_synthetic, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,now()) ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, email = EXCLUDED.email, phone = EXCLUDED.phone, auth_provider = EXCLUDED.auth_provider, auth_subject = EXCLUDED.auth_subject, is_synthetic = users.is_synthetic OR EXCLUDED.is_synthetic RETURNING id, name, email, phone, auth_provider AS "authProvider", auth_subject AS "authSubject", is_synthetic AS "isSynthetic", created_at AS "createdAt"`, [requireUserId(user.id), user.name || user.email || 'Rovva player', user.email || null, user.phone || null, user.authProvider || null, user.authSubject || null, Boolean(user.isSynthetic)]);
+      const result = await query(`INSERT INTO users (id, name, email, phone, auth_provider, auth_subject, is_synthetic, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,now()) ON CONFLICT (id) DO UPDATE SET name = CASE WHEN $8 THEN users.name ELSE EXCLUDED.name END, email = EXCLUDED.email, phone = EXCLUDED.phone, auth_provider = EXCLUDED.auth_provider, auth_subject = EXCLUDED.auth_subject, is_synthetic = users.is_synthetic OR EXCLUDED.is_synthetic RETURNING id, name, email, phone, auth_provider AS "authProvider", auth_subject AS "authSubject", is_synthetic AS "isSynthetic", created_at AS "createdAt"`, [requireUserId(user.id), user.name || user.email || 'Rovva player', user.email || null, user.phone || null, user.authProvider || null, user.authSubject || null, Boolean(user.isSynthetic), Boolean(user.preserveName)]);
       await this.ensureWallet(user.id);
       return result.rows[0];
+    },
+    async updateUserName(userId, name) {
+      const result = await query('UPDATE users SET name = $2 WHERE id = $1 RETURNING id, name', [requireUserId(userId), name]);
+      return result.rows[0] || null;
     },
     // One cheap read on the hot path; the wallet, its accounts and (outside production) its fake opening balance are created together.
     async ensureWallet(userId) {
@@ -586,6 +594,9 @@ export function createPostgresStore({ connectionString = process.env.DATABASE_UR
       const client = await db.connect();
       try {
         await client.query('BEGIN');
+        await client.query('DELETE FROM squad_moderation_actions WHERE report_id IN (SELECT id FROM squad_post_reports WHERE squad_id = $1)', [id]);
+        await client.query('DELETE FROM squad_post_reports WHERE squad_id = $1', [id]);
+        await client.query('DELETE FROM squad_user_controls WHERE squad_id = $1', [id]);
         await client.query('DELETE FROM squad_invites WHERE squad_id = $1', [id]);
         await client.query('DELETE FROM squad_posts WHERE squad_id = $1', [id]);
         await client.query('DELETE FROM squad_members WHERE squad_id = $1', [id]);
@@ -673,11 +684,50 @@ export function createPostgresStore({ connectionString = process.env.DATABASE_UR
       });
     },
     async listSquadPosts(squadId, { after = 0, limit = 50 } = {}) {
-      const columns = `p.seq::int AS seq, p.id, p.squad_id AS "squadId", p.user_id AS "userId", u.name, p.bet_id AS "betId", p.body, p.translations, p.created_at AS "createdAt"`;
+      const columns = `p.seq::int AS seq, p.id, p.squad_id AS "squadId", p.user_id AS "userId", u.name, p.bet_id AS "betId", p.body, p.translations, p.hidden_at AS "hiddenAt", p.created_at AS "createdAt"`;
       const result = after > 0
         ? await query(`SELECT ${columns} FROM squad_posts p JOIN users u ON u.id = p.user_id WHERE p.squad_id = $1 AND p.seq > $2 ORDER BY p.seq ASC LIMIT $3`, [squadId, after, limit])
         : await query(`SELECT * FROM (SELECT ${columns} FROM squad_posts p JOIN users u ON u.id = p.user_id WHERE p.squad_id = $1 ORDER BY p.seq DESC LIMIT $2) latest ORDER BY seq ASC`, [squadId, limit]);
       return result.rows;
+    },
+    async squadPost(squadId, postId) {
+      return (await query('SELECT id, squad_id AS "squadId", user_id AS "userId", body, hidden_at AS "hiddenAt" FROM squad_posts WHERE squad_id = $1 AND id = $2', [squadId, postId])).rows[0] || null;
+    },
+    async recentSquadPostCount(squadId, userId, since) {
+      return Number((await query('SELECT COUNT(*)::int AS count FROM squad_posts WHERE squad_id = $1 AND user_id = $2 AND created_at >= $3', [squadId, userId, since])).rows[0].count);
+    },
+    async squadControls(squadId, actorId) {
+      return (await query('SELECT squad_id AS "squadId", actor_user_id AS "actorUserId", target_user_id AS "targetUserId", kind, created_at AS "createdAt" FROM squad_user_controls WHERE squad_id = $1 AND actor_user_id = $2', [squadId, actorId])).rows;
+    },
+    async setSquadControl(squadId, actorId, targetId, kind, enabled) {
+      if (enabled) await query('INSERT INTO squad_user_controls (squad_id, actor_user_id, target_user_id, kind) VALUES ($1,$2,$3,$4) ON CONFLICT (squad_id, actor_user_id, target_user_id, kind) DO NOTHING', [squadId, actorId, targetId, kind]);
+      else await query('DELETE FROM squad_user_controls WHERE squad_id = $1 AND actor_user_id = $2 AND target_user_id = $3 AND kind = $4', [squadId, actorId, targetId, kind]);
+      return { enabled };
+    },
+    async reportSquadPost({ id, squadId, postId, reporterId, reason, createdAt }) {
+      return (await query(`INSERT INTO squad_post_reports (id, squad_id, post_id, reporter_id, reason, created_at) VALUES ($1,$2,$3,$4,$5,$6)
+        ON CONFLICT (post_id, reporter_id) DO UPDATE SET reason = squad_post_reports.reason
+        RETURNING id, squad_id AS "squadId", post_id AS "postId", reporter_id AS "reporterId", reason, status, created_at AS "createdAt"`, [id, squadId, postId, reporterId, reason, createdAt])).rows[0];
+    },
+    async squadReports(status = 'open') {
+      return (await query(`SELECT r.id, r.squad_id AS "squadId", r.post_id AS "postId", r.reporter_id AS "reporterId", r.reason, r.status, r.created_at AS "createdAt", r.reviewed_at AS "reviewedAt", r.reviewed_by AS "reviewedBy", p.body AS "postBody", p.user_id AS "postAuthorId"
+        FROM squad_post_reports r JOIN squad_posts p ON p.id = r.post_id WHERE r.status = $1 ORDER BY r.created_at ASC LIMIT 100`, [status])).rows;
+    },
+    async reviewSquadReport(id, actorId, decision, at) {
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        const result = await client.query('SELECT id, post_id AS "postId", status FROM squad_post_reports WHERE id = $1 FOR UPDATE', [id]);
+        const report = result.rows[0];
+        if (!report) { await client.query('ROLLBACK'); return null; }
+        if (report.status !== 'open') { await client.query('ROLLBACK'); return report; }
+        if (decision === 'hide') await client.query('UPDATE squad_posts SET hidden_at = $2 WHERE id = $1', [report.postId, at]);
+        await client.query('UPDATE squad_post_reports SET status = $2, reviewed_by = $3, reviewed_at = $4 WHERE id = $1', [id, decision === 'hide' ? 'reviewed' : 'dismissed', actorId, at]);
+        await client.query('INSERT INTO squad_moderation_actions (report_id, actor_id, decision, created_at) VALUES ($1,$2,$3,$4)', [id, actorId, decision, at]);
+        await client.query('COMMIT');
+        return { ...report, status: decision === 'hide' ? 'reviewed' : 'dismissed', reviewedBy: actorId, reviewedAt: at };
+      } catch (error) { await client.query('ROLLBACK'); throw error; }
+      finally { client.release(); }
     },
     async createSquadPost({ id, squadId, userId, betId = null, body, translations = null, createdAt }) {
       userId = requireUserId(userId);
@@ -701,12 +751,21 @@ export function createPostgresStore({ connectionString = process.env.DATABASE_UR
         ORDER BY b.accepted_at DESC`, [squadId]);
       return result.rows.map((row) => ({ ...row, odds: Number(row.odds), stakeMinor: Number(row.stakeMinor), potentialReturnMinor: Number(row.potentialReturnMinor) }));
     },
-    async createSquadInvite({ id, squadId, code, createdBy, createdAt }) {
-      const result = await query(`INSERT INTO squad_invites (id, squad_id, code, created_by, status, created_at) VALUES ($1,$2,$3,$4,'pending',$5) RETURNING id, squad_id AS "squadId", code, created_by AS "createdBy", status, created_at AS "createdAt"`, [id, squadId, code, createdBy, createdAt]);
+    async createSquadInvite({ id, squadId, code, createdBy, createdAt, expiresAt }) {
+      const expiry = expiresAt || new Date(new Date(createdAt).getTime() + 7 * 86400000).toISOString();
+      const result = await query(`INSERT INTO squad_invites (id, squad_id, code, created_by, status, created_at, expires_at) VALUES ($1,$2,$3,$4,'pending',$5,$6) RETURNING id, squad_id AS "squadId", code, created_by AS "createdBy", status, created_at AS "createdAt", expires_at AS "expiresAt", revoked_at AS "revokedAt"`, [id, squadId, code, createdBy, createdAt, expiry]);
       return result.rows[0];
     },
+    async listSquadInvites(squadId) {
+      const result = await query(`SELECT id, squad_id AS "squadId", code, created_by AS "createdBy", status, created_at AS "createdAt", expires_at AS "expiresAt", revoked_at AS "revokedAt", accepted_by AS "acceptedBy", accepted_at AS "acceptedAt" FROM squad_invites WHERE squad_id = $1 ORDER BY created_at DESC`, [squadId]);
+      return result.rows;
+    },
     async squadInviteByCode(code) {
-      const result = await query(`SELECT id, squad_id AS "squadId", code, created_by AS "createdBy", status, created_at AS "createdAt", accepted_by AS "acceptedBy", accepted_at AS "acceptedAt" FROM squad_invites WHERE code = $1`, [code]);
+      const result = await query(`SELECT id, squad_id AS "squadId", code, created_by AS "createdBy", status, created_at AS "createdAt", expires_at AS "expiresAt", revoked_at AS "revokedAt", accepted_by AS "acceptedBy", accepted_at AS "acceptedAt" FROM squad_invites WHERE code = $1`, [code]);
+      return result.rows[0] || null;
+    },
+    async revokeSquadInvite(squadId, inviteId) {
+      const result = await query(`UPDATE squad_invites SET status = CASE WHEN status = 'pending' THEN 'revoked' ELSE status END, revoked_at = CASE WHEN status = 'pending' THEN now() ELSE revoked_at END WHERE id = $1 AND squad_id = $2 RETURNING id, squad_id AS "squadId", code, status, created_at AS "createdAt", expires_at AS "expiresAt", revoked_at AS "revokedAt"`, [inviteId, squadId]);
       return result.rows[0] || null;
     },
     async acceptSquadInvite(code, userId) {
@@ -714,10 +773,18 @@ export function createPostgresStore({ connectionString = process.env.DATABASE_UR
       const client = await db.connect();
       try {
         await client.query('BEGIN');
-        const inviteResult = await client.query(`SELECT id, squad_id AS "squadId", status FROM squad_invites WHERE code = $1 FOR UPDATE`, [code]);
+        const inviteResult = await client.query(`SELECT id, squad_id AS "squadId", status, accepted_by AS "acceptedBy", expires_at AS "expiresAt" FROM squad_invites WHERE code = $1 FOR UPDATE`, [code]);
         const invite = inviteResult.rows[0];
         if (!invite) throw Object.assign(new Error('Invite not found.'), { statusCode: 404 });
+        if (invite.status === 'accepted' && invite.acceptedBy === userId) {
+          const existingMembership = await client.query('SELECT 1 FROM squad_members WHERE squad_id = $1 AND user_id = $2', [invite.squadId, userId]);
+          if (existingMembership.rowCount) { await client.query('COMMIT'); return invite.squadId; }
+        }
         if (invite.status !== 'pending') throw Object.assign(new Error('Invite is no longer valid.'), { statusCode: 409 });
+        if (invite.expiresAt && new Date(invite.expiresAt).getTime() <= Date.now()) {
+          await client.query(`UPDATE squad_invites SET status = 'revoked', revoked_at = now() WHERE id = $1`, [invite.id]);
+          throw Object.assign(new Error('Invite has expired.'), { statusCode: 409 });
+        }
         await client.query(`UPDATE squad_invites SET status = 'accepted', accepted_by = $1, accepted_at = now() WHERE id = $2`, [userId, invite.id]);
         await client.query(`INSERT INTO squad_members (squad_id, user_id, role, created_at) VALUES ($1,$2,'member', now()) ON CONFLICT (squad_id, user_id) DO NOTHING`, [invite.squadId, userId]);
         await client.query('COMMIT');
