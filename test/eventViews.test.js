@@ -31,3 +31,16 @@ test('list events drop markets and full history; detail events keep them', () =>
   assert.equal(detail.probabilityHistory.length, history.length);
   assert.equal(detail.slim, undefined);
 });
+
+test('mock match details share a labeled, deterministic demo history without inventing prices for other providers', () => {
+  const mock = { id: 'al-ahly-esperance', provider: 'mock', status: 'live', odds: { home: '1.95', draw: '2.90', away: '3.60' } };
+  const first = toDetailEvent(mock);
+  const second = toDetailEvent(mock);
+  assert.equal(first.historyKind, 'synthetic');
+  assert.match(first.historySource, /Synthetic demo/);
+  assert.equal(first.probabilityHistory.length, 721);
+  assert.deepEqual(first.probabilityHistory.map(({ home, draw, away }) => [home, draw, away]), second.probabilityHistory.map(({ home, draw, away }) => [home, draw, away]));
+  assert.equal(toListEvent(mock).probabilityHistory, undefined);
+  assert.equal(toDetailEvent({ ...mock, provider: 'the-odds-api' }).probabilityHistory, undefined);
+  assert.deepEqual(toDetailEvent({ ...mock, probabilityHistory: [] }).probabilityHistory, []);
+});
