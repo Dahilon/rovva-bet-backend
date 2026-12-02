@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import sharp from 'sharp';
 import { createTeamAssets, teamKey, imageExtension } from '../server/teamAssets.js';
+import { extractTeamColors, eventTeamColors } from '../server/teamColors.js';
 import { allowedURL, uniqueTeam, createLogoSources } from '../server/logoSources.js';
 import { createRovvaRequestHandler } from '../server/index.js';
 
@@ -26,6 +28,31 @@ test('saved logos survive restart, refresh across instances, and preserve expire
   assert.equal(restarted.enrich(event).participants[1].asset, null);
   assert.notEqual(teamKey(event, 'Arsenal'), teamKey({ league: 'NBA' }, 'Arsenal'));
   assert.notEqual(teamKey({ league: 'Division One', country: 'A' }, 'United'), teamKey({ league: 'Division One', country: 'B' }, 'United'));
+});
+test('verified crest colors are extracted once, saved by team, and reused across events', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rovva-colors-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const assets = createTeamAssets(root);
+  const blue = await sharp({ create: { width: 24, height: 24, channels: 4, background: '#0055CC' } }).png().toBuffer();
+  const red = await sharp({ create: { width: 24, height: 24, channels: 4, background: '#990033' } }).png().toBuffer();
+  const first = { id: 'first', league: 'Premier League', home: 'Blue Club', away: 'Red Club' };
+  for (const [side, bytes] of [['home', blue], ['away', red]]) {
+    const key = teamKey(first, first[side]);
+    assets.save(key, { name: first[side], asset: { verified: true, url: assets.storeImage(bytes, 'image/png') } });
+    assert.match((await assets.ensureColors(key)).primary, /^#[0-9A-F]{6}$/);
+  }
+  const second = { ...first, id: 'second' };
+  const participants = createTeamAssets(root).enrich(second).participants;
+  assert.notEqual(participants[0].color, participants[1].color);
+  assert.equal(participants[0].colors.method, 'logo-extracted-v1');
+  assert.equal(participants[0].color, assets.enrich(first).participants[0].color);
+  assert.equal((await assets.ensureColors(teamKey(first, first.home))).primary, participants[0].color);
+  assert.equal((await assets.ensureColors(teamKey(first, first.home), { primary: '#142BAA' })).method, 'curated');
+  assert.equal(createTeamAssets(root).enrich(second).participants[0].color, '#142BAA');
+  const unknown = assets.enrich({ id: 'unknown', league: 'Premier League', home: 'No Logo A', away: 'No Logo B' });
+  assert.deepEqual(unknown.participants.map(p => p.color), ['#4168F7', '#EF4765']);
+  assert.deepEqual(eventTeamColors({ primary: '#CF3344' }, { primary: '#C82F43', secondary: '#EED030' }), { home: '#CF3344', away: '#EED030' });
+  assert.equal(await extractTeamColors(await sharp({ create: { width: 4, height: 4, channels: 4, background: '#FFFFFF' } }).png().toBuffer()), null);
 });
 test('remote assets reject active content, invalid signatures, ambiguous matches and unapproved destinations', () => {
   assert.equal(imageExtension(png, 'image/png'), 'png');
@@ -63,7 +90,9 @@ test('HTTP events and old bets expose saved logos and image endpoint serves the 
     await handler({ url, method: 'GET', headers: {} }, { writeHead(c, h) { code = c; headers = h; }, end(b) { body = b; } });
     return { code, headers, body };
   }
-  assert.equal(JSON.parse((await get('/api/events')).body).events[0].participants[0].asset.url, url);
+  const exposed = JSON.parse((await get('/api/events')).body).events[0].participants;
+  assert.equal(exposed[0].asset.url, url);
+  assert.deepEqual(exposed.map(p => p.color), ['#4168F7', '#EF4765']);
   events = [];
   assert.equal(JSON.parse((await get('/api/bets')).body).bets[0].eventSnapshot.participants[0].asset.url, url);
   const image = await get(url);
