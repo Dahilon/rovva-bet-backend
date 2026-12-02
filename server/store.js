@@ -30,8 +30,8 @@ export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE 
     squads: [{ id: 'demo-squad', ownerId: 'demo-user', name: 'Demo Squad', description: 'Seeded squad for the Skip Login demo path.', visibility: 'public', avatarUrl: null, positionSharingMode: 'all', createdAt: '2026-09-27T12:00:00.000Z', updatedAt: '2026-09-27T12:00:00.000Z' }],
     chapaPaymentIntents: [], reconciliationItems: [], webhookEvents: [], paymentVerifications: [], heldStakes: {},
     squadMembers: [{ squadId: 'demo-squad', userId: 'demo-user', role: 'owner', createdAt: '2026-09-27T12:00:00.000Z' }],
-    squadInvites: [], squadPosts: [], matchChatMessages: [], auditEvents: [],
-    marketPriceHistory: [], externalMarketLinks: [], sportsbookOddsSnapshots: [], supportRequests: [], supportRequestActions: [],
+    squadInvites: [], squadPosts: [], squadPostReports: [], squadUserControls: [], squadModerationActions: [], matchChatMessages: [], auditEvents: [],
+    marketPriceHistory: [], externalMarketLinks: [], sportsbookOddsSnapshots: [], supportRequests: [], supportRequestActions: [], supportRequestMessages: [], notifications: [],
   };
   let state = structuredClone(initial);
   if (persist && fs.existsSync(resolvedPath)) {
@@ -39,6 +39,11 @@ export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE 
   }
   state.supportRequests ||= [];
   state.supportRequestActions ||= [];
+  state.supportRequestMessages ||= [];
+  state.notifications ||= [];
+  state.squadPostReports ||= [];
+  state.squadUserControls ||= [];
+  state.squadModerationActions ||= [];
   const save = () => {
     if (!persist) return;
     fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
@@ -138,7 +143,8 @@ export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE 
       return request;
     },
     supportRequests(userId) { userId = requireUserId(userId); return state.supportRequests.filter((item) => item.userId === userId).sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))); },
-    supportRequest(id, userId) { userId = requireUserId(userId); return state.supportRequests.find((item) => item.id === id && item.userId === userId) || null; },
+    supportRequest(id, userId) { userId = requireUserId(userId); const request = state.supportRequests.find((item) => item.id === id && item.userId === userId) || null; return request ? { ...request, messages: state.supportRequestMessages.filter((message) => message.requestId === id).map(({ authorId: _authorId, ...message }) => message) } : null; },
+    addSupportCustomerMessage({ requestId, userId, id, body, createdAt }) { userId = requireUserId(userId); const request = state.supportRequests.find((item) => item.id === requestId && item.userId === userId); if (!request) throw Object.assign(new Error('Support request not found.'), { statusCode: 404, code: 'support_request_not_found' }); const message = String(body || '').trim(); if (!message || message.length > 4000) throw Object.assign(new Error('Message must be between 1 and 4000 characters.'), { statusCode: 400, code: 'invalid_support_message' }); const row = { id, requestId, authorType: 'customer', authorId: userId, body: message, createdAt: createdAt || new Date().toISOString() }; state.supportRequestMessages.push(row); request.updatedAt = row.createdAt; if (request.status === 'needs_information') request.status = 'in_review'; save(); const { authorId: _authorId, ...publicMessage } = row; return publicMessage; },
     supportQueue(params, { actorId, role }) {
       if (!paymentStaffPermissions(role, actorId).view) throw Object.assign(new Error('Staff access required.'), { statusCode: 403, code: 'support_staff_forbidden' });
       const status = params.get('status') || 'submitted';
@@ -151,7 +157,7 @@ export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE 
     supportCase(id, { actorId, role }) {
       if (!paymentStaffPermissions(role, actorId).view) throw Object.assign(new Error('Staff access required.'), { statusCode: 403, code: 'support_staff_forbidden' });
       const request = state.supportRequests.find((item) => item.id === id);
-      return request ? { request, actions: state.supportRequestActions.filter((action) => action.requestId === id).sort((a, b) => a.caseVersion - b.caseVersion) } : null;
+      return request ? { request, actions: state.supportRequestActions.filter((action) => action.requestId === id).sort((a, b) => a.caseVersion - b.caseVersion), messages: state.supportRequestMessages.filter((message) => message.requestId === id) } : null;
     },
     applySupportCaseAction(input, role) {
       const permission = input.kind === 'assignment' ? 'assign' : 'comment';
@@ -170,13 +176,23 @@ export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE 
       if (action.kind === 'status') request.status = action.nextStatus;
       state.supportRequestActions.push(action); save(); return { duplicate: false, action, request };
     },
+    addSupportStaffReply({ requestId, id, actorId, body }, role) { if (!paymentStaffPermissions(role, actorId).comment) throw Object.assign(new Error('Your staff role cannot reply to support cases.'), { statusCode: 403, code: 'support_reply_forbidden' }); const request = state.supportRequests.find((item) => item.id === requestId); if (!request) throw Object.assign(new Error('Support request not found.'), { statusCode: 404, code: 'support_request_not_found' }); const message = String(body || '').trim(); if (!message || message.length > 4000) throw Object.assign(new Error('Reply must be between 1 and 4000 characters.'), { statusCode: 400, code: 'invalid_support_message' }); const row = { id, requestId, authorType: 'staff', authorId, body: message, createdAt: new Date().toISOString() }; state.supportRequestMessages.push(row); state.notifications.push({ id: `NOTIF-${id}`, userId: request.userId, kind: 'support_reply', title: 'Rovva support replied', body: 'There is a new reply on your support request.', requestId, readAt: null, createdAt: row.createdAt }); request.updatedAt = row.createdAt; if (request.status === 'submitted') request.status = 'in_review'; save(); return { message: row }; },
+    notifications(userId) { userId = requireUserId(userId); return state.notifications.filter(item => item.userId === userId).sort((a,b) => String(b.createdAt).localeCompare(String(a.createdAt))).slice(0, 50).map(({ userId: _userId, ...item }) => item); },
+    markNotificationRead(id, userId) { userId = requireUserId(userId); const notification = state.notifications.find(item => item.id === id && item.userId === userId); if (!notification) return null; notification.readAt ||= new Date().toISOString(); save(); const { userId: _userId, ...publicNotification } = notification; return publicNotification; },
     upsertUser(user) {
       const current = state.users.find((item) => item.id === user.id);
-      const next = { id: requireUserId(user.id), name: user.name || user.email || 'Rovva player', email: user.email || null, phone: user.phone || null, authProvider: user.authProvider || null, authSubject: user.authSubject || null, isSynthetic: Boolean(current?.isSynthetic || user.isSynthetic), createdAt: current?.createdAt || new Date().toISOString() };
+      const next = { id: requireUserId(user.id), name: user.preserveName && current ? current.name : user.name || user.email || 'Rovva player', email: user.email || null, phone: user.phone || null, authProvider: user.authProvider || null, authSubject: user.authSubject || null, isSynthetic: Boolean(current?.isSynthetic || user.isSynthetic), createdAt: current?.createdAt || new Date().toISOString() };
       if (current) Object.assign(current, next); else state.users.push(next);
       if (!state.wallets.some((item) => item.userId === user.id)) state.wallets.push({ id: `wallet-${user.id}`, userId: user.id, currency: 'ETB', balanceMinor: 100000, heldMinor: 0, openingBalanceMinor: 100000 });
       save();
       return next;
+    },
+    updateUserName(userId, name) {
+      const user = state.users.find((item) => item.id === requireUserId(userId));
+      if (!user) return null;
+      user.name = name;
+      save();
+      return { id: user.id, name: user.name };
     },
     wallet(userId) { userId = requireUserId(userId); return walletView(userId); },
     ensureWallet(userId) { userId = requireUserId(userId); if (!wallet(userId)) { state.wallets.push({ id: `wallet-${userId}`, userId, currency: 'ETB', balanceMinor: 100000, heldMinor: 0, openingBalanceMinor: 100000 }); save(); } },
@@ -444,6 +460,10 @@ export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE 
       return squad;
     },
     deleteSquad(id) {
+      const reportIds = new Set(state.squadPostReports.filter((row) => row.squadId === id).map((row) => row.id));
+      state.squadModerationActions = state.squadModerationActions.filter((row) => !reportIds.has(row.reportId));
+      state.squadPostReports = state.squadPostReports.filter((row) => row.squadId !== id);
+      state.squadUserControls = state.squadUserControls.filter((row) => row.squadId !== id);
       state.squads = state.squads.filter((squad) => squad.id !== id);
       state.squadMembers = state.squadMembers.filter((member) => member.squadId !== id);
       state.squadInvites = state.squadInvites.filter((invite) => invite.squadId !== id);
@@ -482,6 +502,30 @@ export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE 
         .sort((a, b) => a.seq - b.seq);
       const page = after > 0 ? all.filter((post) => post.seq > after).slice(0, limit) : all.slice(-limit);
       return page.map((post) => ({ ...post, name: state.users.find((user) => user.id === post.userId)?.name || 'Rovva player' }));
+    },
+    squadPost(squadId, postId) { return state.squadPosts.find((post) => post.squadId === squadId && post.id === postId) || null; },
+    recentSquadPostCount(squadId, userId, since) { return state.squadPosts.filter((post) => post.squadId === squadId && post.userId === userId && post.createdAt >= since).length; },
+    squadControls(squadId, actorId) { return state.squadUserControls.filter((row) => row.squadId === squadId && row.actorUserId === actorId); },
+    setSquadControl(squadId, actorId, targetId, kind, enabled) {
+      state.squadUserControls = state.squadUserControls.filter((row) => !(row.squadId === squadId && row.actorUserId === actorId && row.targetUserId === targetId && row.kind === kind));
+      if (enabled) state.squadUserControls.push({ squadId, actorUserId: actorId, targetUserId: targetId, kind, createdAt: new Date().toISOString() });
+      save();
+      return { enabled };
+    },
+    reportSquadPost({ id, squadId, postId, reporterId, reason, createdAt }) {
+      const existing = state.squadPostReports.find((row) => row.postId === postId && row.reporterId === reporterId);
+      if (existing) return existing;
+      const row = { id, squadId, postId, reporterId, reason, status: 'open', createdAt, reviewedAt: null, reviewedBy: null };
+      state.squadPostReports.push(row); save(); return row;
+    },
+    squadReports(status = 'open') { return state.squadPostReports.filter((row) => row.status === status).map((row) => ({ ...row, post: this.squadPost(row.squadId, row.postId) })); },
+    reviewSquadReport(id, actorId, decision, at) {
+      const row = state.squadPostReports.find((item) => item.id === id);
+      if (!row) return null;
+      if (row.status !== 'open') return row;
+      row.status = decision === 'dismiss' ? 'dismissed' : 'reviewed'; row.reviewedBy = actorId; row.reviewedAt = at;
+      if (decision === 'hide') { const post = this.squadPost(row.squadId, row.postId); if (post) post.hiddenAt = at; }
+      state.squadModerationActions.push({ reportId: id, actorId, decision, createdAt: at }); save(); return row;
     },
     createSquadPost({ id, squadId, userId, betId = null, body, translations = null, createdAt }) {
       userId = requireUserId(userId);
@@ -565,18 +609,27 @@ export function createDevelopmentStore({ filePath = process.env.ROVVA_DEV_STORE 
         .map((bet) => ({ ...bet, user: state.users.find((user) => user.id === bet.userId)?.name || 'Rovva player' }))
         .sort((a, b) => new Date(b.acceptedAt || 0) - new Date(a.acceptedAt || 0));
     },
-    createSquadInvite({ id, squadId, code, createdBy, createdAt }) {
-      const invite = { id, squadId, code, createdBy, status: 'pending', createdAt, acceptedBy: null, acceptedAt: null };
+    createSquadInvite({ id, squadId, code, createdBy, createdAt, expiresAt }) {
+      const invite = { id, squadId, code, createdBy, status: 'pending', createdAt, expiresAt: expiresAt || new Date(new Date(createdAt).getTime() + 7 * 86400000).toISOString(), revokedAt: null, acceptedBy: null, acceptedAt: null };
       state.squadInvites.unshift(invite);
       save();
       return invite;
     },
+    listSquadInvites(squadId) { return state.squadInvites.filter((invite) => invite.squadId === squadId).map((invite) => ({ ...invite })); },
     squadInviteByCode(code) { return state.squadInvites.find((invite) => invite.code === code) || null; },
+    revokeSquadInvite(squadId, inviteId) {
+      const invite = state.squadInvites.find((item) => item.id === inviteId && item.squadId === squadId);
+      if (!invite) return null;
+      if (invite.status === 'pending') { invite.status = 'revoked'; invite.revokedAt = new Date().toISOString(); save(); }
+      return invite;
+    },
     acceptSquadInvite(code, userId) {
       userId = requireUserId(userId);
       const invite = state.squadInvites.find((item) => item.code === code);
       if (!invite) throw Object.assign(new Error('Invite not found.'), { statusCode: 404 });
+      if (invite.status === 'accepted' && invite.acceptedBy === userId && this.squadMembership(invite.squadId, userId)) return invite.squadId;
       if (invite.status !== 'pending') throw Object.assign(new Error('Invite is no longer valid.'), { statusCode: 409 });
+      if (invite.expiresAt && new Date(invite.expiresAt).getTime() <= Date.now()) { invite.status = 'revoked'; invite.revokedAt = new Date().toISOString(); save(); throw Object.assign(new Error('Invite has expired.'), { statusCode: 409 }); }
       invite.status = 'accepted';
       invite.acceptedBy = userId;
       invite.acceptedAt = new Date().toISOString();
