@@ -41,7 +41,26 @@ export async function readSupportCase(db, id, { actorId, role }) {
   const request = (await db.query(`SELECT ${requestColumns} FROM support_requests WHERE id=$1`, [id])).rows[0];
   if (!request) return null;
   const actions = (await db.query(`SELECT ${actionColumns} FROM support_request_actions WHERE request_id=$1 ORDER BY case_version,id`, [id])).rows;
-  return { request, actions };
+  const messages = (await db.query(`SELECT id,author_type AS "authorType",author_id AS "authorId",body,created_at AS "createdAt" FROM support_request_messages WHERE request_id=$1 ORDER BY created_at,id`, [id])).rows;
+  return { request, actions, messages };
+}
+
+export async function addSupportStaffReply(db, input, role) {
+  if (!paymentStaffPermissions(role, input.actorId).comment) throw fail('Your staff role cannot reply to support cases.', 403, 'support_reply_forbidden');
+  const body = String(input.body || '').trim();
+  if (!body || body.length > 4000) throw fail('Reply must be between 1 and 4000 characters.');
+  const client = await db.connect();
+  try {
+    await client.query('BEGIN');
+    const request = (await client.query('SELECT id,user_id FROM support_requests WHERE id=$1 FOR UPDATE', [input.requestId])).rows[0];
+    if (!request) throw fail('Support request not found.', 404, 'support_request_not_found');
+    const message = (await client.query(`INSERT INTO support_request_messages (id,request_id,author_type,author_id,body) VALUES ($1,$2,'staff',$3,$4) RETURNING id,author_type AS "authorType",body,created_at AS "createdAt"`, [input.id, input.requestId, input.actorId, body])).rows[0];
+    await client.query(`INSERT INTO notifications (id,user_id,kind,title,body,request_id) VALUES ($1,$2,'support_reply','Rovva support replied',$3,$4)`, [`NOTIF-${input.id}`, request.user_id, 'There is a new reply on your support request.', input.requestId]);
+    await client.query("UPDATE support_requests SET updated_at=now(),status=CASE WHEN status='submitted' THEN 'in_review' ELSE status END WHERE id=$1", [input.requestId]);
+    await client.query('COMMIT');
+    return { message };
+  } catch (error) { await client.query('ROLLBACK'); throw error; }
+  finally { client.release(); }
 }
 
 export async function applySupportCaseAction(db, input, role) {
