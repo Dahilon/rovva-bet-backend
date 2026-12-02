@@ -6,6 +6,10 @@ This service is fake-money-only. `REAL_MONEY_ENABLED` must remain `false` until 
 
 ## Run locally
 
+For the simple website and Android preview, run `npm run dev` here. It starts only the isolated fake-money JSON demo API at `http://127.0.0.1:8790/health`. Run `npm run dev` separately in `../RovvaBetApp` and `../RovvaNative`.
+
+The PostgreSQL-backed server is still available through the `server` and migration commands below.
+
 For the new **recorded sports replay**, use `npm run replay` instead of the normal
 server command. It uses isolated fake-money files and requires no database.
 The sibling frontend can start both with `npm run dev:replay`.
